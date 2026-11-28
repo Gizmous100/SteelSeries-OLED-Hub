@@ -1,0 +1,46 @@
+name: Device support
+description: A SteelSeries keyboard, mouse or headset is not detected or not fully supported
+labels: ["device support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The app is tested on an Apex 7, Rival 5 and Arctis Nova 7 Gen 2. Reports from other devices help a lot!
+        Before submitting: turn on **Enable Debug Logging** in the tray menu, use the device for a minute (for a headset: switch it on, off, and plug in the charging cable once), then create the ZIP with **🐞 Report a Bug...**.
+  - type: dropdown
+    id: device-type
+    attributes:
+      label: Device type
+      options:
+        - Headset (battery / mute)
+        - Keyboard (OLED screen)
+        - Mouse (lighting)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Exact model
+      placeholder: e.g. Arctis Nova 5 Wireless, Arctis 7+, Apex Pro TKL Wireless Gen 3
+    validations:
+      required: true
+  - type: textarea
+    id: behaviour
+    attributes:
+      label: What works and what does not?
+      placeholder: e.g. the battery is never shown / shows 3% / mute does not sync
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      placeholder: e.g. v1.56
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Bug report ZIP
+      description: Drag the ZIP from "Report a Bug..." here. The "HID RAW" lines in debug.log show what the device sends.

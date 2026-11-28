@@ -1,6 +1,6 @@
 from threading import Thread
 from queue import Queue, Empty
-from time import sleep, time
+from time import sleep, time, localtime
 import logging
 
 from src.SpotifyAPI import SpotifyAPI
@@ -12,6 +12,7 @@ from src.Weather import WeatherModule
 from src.volume import VolumeOverlay
 from src.ProfileOverlay import ProfileOverlay
 from src.LockKeysOverlay import LockKeysOverlay
+from src.BatteryOverlay import BatteryOverlay, LowBatteryWatcher
 from src.image_utils import convert_to_bitmap
 from src.UserPreferences import UserPreferences
 from src.Systray import run_systray_async
@@ -27,7 +28,7 @@ from src.afk_logic import (
     is_gamepad_or_external_active,
     wake_reason as afk_wake_reason,
 )
-from src.utils import is_process_running, find_steelseries_gg_path, launch_process, get_idle_time_ms, get_last_input_info, get_cursor_pos, get_keyboard_lock_states
+from src.utils import is_process_running, find_steelseries_gg_path, launch_process, get_idle_time_ms, get_last_input_info, get_cursor_pos, get_keyboard_lock_states, is_workstation_locked
 import asyncio
 
 import ctypes
@@ -94,7 +95,10 @@ class DisplayManager:
             self.spotify_api = None
         
         self.steelseries_api = SteelSeriesAPI()
-        
+        self._apply_afk_devices()
+        self._night_mode_on = False
+        self._last_night_check = 0.0
+
         # Lock for thread-safety across shared state like self.player
         self._lock = __import__('threading').Lock()
         # Lock for _last_sent_frame dedup logic accessed from multiple threads
@@ -106,6 +110,14 @@ class DisplayManager:
         lock_timeout = float(self.user_preferences.get_preference("lock_keys_overlay_duration") or 1.8)
         self.lock_keys_overlay = LockKeysOverlay(config, timeout=lock_timeout)
         self._last_lock_states = get_keyboard_lock_states()
+        # Low headset battery warning (checked every few seconds in the render loop)
+        self.battery_overlay = BatteryOverlay(config)
+        self._low_battery_watcher = LowBatteryWatcher()
+        self._last_battery_check = 0.0
+        # Win+L: AFK as soon as the session is locked, wake when it is unlocked
+        self._session_locked = False
+        self._afk_by_lock = False
+        self._last_lock_check_ms = 0
         self._last_active_loadout_name = ""
         self._test_profile_idx = 0
         self.hardware_monitor = HardwareMonitor(config, self.user_preferences)
@@ -179,6 +191,9 @@ class DisplayManager:
         # Headset battery, shown top-right on the clock (opt-in; needs HID sync)
         self.timer.battery_getter = lambda: (
             self._hid_listener.current_battery() if self._hid_listener else None
+        )
+        self.timer.battery_charging_getter = lambda: (
+            self._hid_listener.current_battery_charging() if self._hid_listener else False
         )
         self.timer.weather_getter = lambda: (
             self.weather.get_weather_data() if hasattr(self, "weather") else None
@@ -1004,6 +1019,10 @@ class DisplayManager:
             if hasattr(self, "_discord_ipc"):
                 self._discord_ipc.extension_receiver = self.extension_receiver
 
+        # AFK device selection and the night schedule take effect on save
+        self._apply_afk_devices()
+        self._last_night_check = 0.0
+
         # Apply user RGB preference on transitions only (never in the render loop).
         # Respect the active profile's colour so saving settings does not revert it.
         if hasattr(self, "steelseries_api") and self.steelseries_api:
@@ -1132,6 +1151,181 @@ class DisplayManager:
         else:
             caption = "FPS"
         self.timer.draw_value_face(draw, x_left, x_right, value, caption)
+
+    # Per-profile OLED views (profile_oled_views: GG profile name -> view key)
+    PROFILE_VIEWS = ("clock", "stats", "player", "weather", "empty")
+
+    def _profile_views_active(self) -> bool:
+        views = self.user_preferences.get_preference("profile_oled_views") or {}
+        return isinstance(views, dict) and any(v in self.PROFILE_VIEWS for v in views.values())
+
+    def _profile_oled_view(self):
+        """View chosen for the active GG profile, or None for the default rules."""
+        name = getattr(self, "_active_profile_name", None)
+        if not name:
+            return None
+        views = self.user_preferences.get_preference("profile_oled_views") or {}
+        view = views.get(name) if isinstance(views, dict) else None
+        return view if view in self.PROFILE_VIEWS else None
+
+    def _player_frame(self):
+        """Next music player frame (None when the player lock is busy)."""
+        img = None
+        # Use lock with timeout to prevent deadlock hangs
+        if self._lock.acquire(timeout=0.1):
+            try:
+                img = self.player.next_step()
+            finally:
+                self._lock.release()
+        # paused threshold (backup check; the state logic already handles this, kept as a safety net)
+        if self.player.pause_started and (int(time() * 1000) - self.player.pause_started) > self.timer_threshold:
+            self.state = State.SHOW_CLOCK
+        return convert_to_bitmap(img) if img else None
+
+    def _profile_view_frame(self, view):
+        if view == "stats":
+            return convert_to_bitmap(self.hardware_monitor.get_image())
+        if view == "player" and self.state == State.SHOW_PLAYER:
+            frame = self._player_frame()
+            if frame is not None:
+                return frame
+        if view in ("clock", "player"):  # player view shows the clock while nothing plays
+            return convert_to_bitmap(self.timer.get_image())
+        if view == "weather":
+            center = self.weather.draw_centered if hasattr(self, "weather") and self.weather.enabled else None
+            return convert_to_bitmap(self.timer.get_layout_image(center, weather_widget=False))
+        # "empty": the clock-screen widgets (battery, lock badges, mute icons) without a face
+        return convert_to_bitmap(self.timer.get_layout_image(None, weather_widget=False))
+
+    def _apply_afk_devices(self):
+        """Tell the lighting layer which devices the AFK blackout turns off."""
+        api = getattr(self, "steelseries_api", None)
+        if not api:
+            return
+        prefs = self.user_preferences
+        keyboard = prefs.get_preference("afk_lights_keyboard")
+        mouse = prefs.get_preference("afk_lights_mouse")
+        try:
+            api.set_afk_devices(keyboard if keyboard is not None else True,
+                                mouse if mouse is not None else True)
+        except Exception as e:
+            logger.debug("AFK device selection failed: %s", e)
+
+    @staticmethod
+    def _parse_hhmm(value, default):
+        try:
+            hours, minutes = str(value).strip().replace(".", ":").split(":")
+            hours, minutes = int(hours), int(minutes)
+            if 0 <= hours < 24 and 0 <= minutes < 60:
+                return hours * 60 + minutes
+        except (TypeError, ValueError):
+            pass
+        return default
+
+    @classmethod
+    def night_window_active(cls, start, end, minute_of_day):
+        """True when minute_of_day lies in [start, end) — the window may cross midnight."""
+        start_m = cls._parse_hhmm(start, 23 * 60)
+        end_m = cls._parse_hhmm(end, 7 * 60)
+        if start_m == end_m:
+            return False
+        if start_m < end_m:
+            return start_m <= minute_of_day < end_m
+        return minute_of_day >= start_m or minute_of_day < end_m
+
+    def _check_night_mode(self):
+        """Lights off during the night window (Settings -> AFK Mode -> Night Mode)."""
+        now = time()
+        if now - self._last_night_check < 20.0:
+            return
+        self._last_night_check = now
+        prefs = self.user_preferences
+        active = False
+        if prefs.get_preference("night_mode_enabled"):
+            lt = localtime(now)
+            active = self.night_window_active(
+                prefs.get_preference("night_mode_start"), prefs.get_preference("night_mode_end"),
+                lt.tm_hour * 60 + lt.tm_min,
+            )
+        if active != self._night_mode_on:
+            self._night_mode_on = active
+            logger.info("Night mode %s: keyboard & mouse lighting %s",
+                        "started" if active else "ended", "off" if active else "restored")
+        try:
+            self.steelseries_api.set_night_mode(active)  # no-op unless the state changes
+        except Exception as e:
+            logger.debug("Night mode update failed: %s", e)
+
+    def _enter_afk(self, now_ms, cur_pos, last_input_tick, reason):
+        """Blank the OLED and request the AFK lighting blackout."""
+        self._is_afk = True
+        self._afk_toggled_time = now_ms
+        self._afk_settled = False
+        self._afk_settled_time = now_ms + 1500
+        self._afk_baseline_input_tick = last_input_tick
+        self._afk_baseline_cursor_pos = cur_pos if cur_pos != (0, 0) else None
+        with self._frame_lock:
+            self._last_sent_frame = None
+        logger.info(f"AFK State changed to: True ({reason})")
+        self._sync_lighting_state()
+        try:
+            if self.steelseries_api.send_frame([0] * 640):
+                with self._frame_lock:
+                    self._last_sent_frame = [0] * 640
+                self._last_frame_sent_time = time()
+        except Exception:
+            pass
+
+    def _poll_session_locked(self, now_ms) -> bool:
+        """Locked-session state, read at most once a second (False when the option is off)."""
+        if not self.user_preferences.get_preference("afk_on_lock"):
+            self._session_locked = False
+            return False
+        if now_ms - self._last_lock_check_ms >= 1000:
+            self._last_lock_check_ms = now_ms
+            self._session_locked = bool(is_workstation_locked())
+        return self._session_locked
+
+    def _handle_session_lock(self, now_ms, cur_pos, locked):
+        if locked:
+            self._afk_by_lock = True
+            if not self._is_afk:
+                last_input_tick, _idle = get_last_input_info()
+                self._enter_afk(now_ms, cur_pos, last_input_tick, "workstation locked")
+            return
+        # Unlocked again: the user is back. Wake now and restart the idle countdown
+        # (unlocking with Windows Hello produces no input the idle timers would see).
+        self._afk_by_lock = False
+        self._last_cursor_move_ms = now_ms
+        self._last_hook_input_ms = now_ms
+        if self._is_afk:
+            self._is_afk = False
+            self._afk_toggled_time = now_ms
+            self._afk_settled = False
+            with self._frame_lock:
+                self._last_sent_frame = None
+            logger.info("AFK State changed to: False (woken by workstation unlock)")
+            self._sync_lighting_state()
+
+    def _check_low_battery(self):
+        """Show the low-battery notice when the headset battery drops to 15% / 5%."""
+        if self._is_afk:
+            return  # the OLED is blank: warn after the wake instead of losing the notice
+        now = time()
+        if now - self._last_battery_check < 5.0:
+            return
+        self._last_battery_check = now
+        if not self._hid_listener or not self.user_preferences.get_preference("low_battery_warning"):
+            return
+        pct = self._hid_listener.current_battery()
+        level = self._low_battery_watcher.update(pct, self._hid_listener.current_battery_charging())
+        if level is not None:
+            self.battery_overlay.trigger(pct, critical=(level <= 5))
+
+    def trigger_low_battery_test(self):
+        """Settings 'Test' button: show the low-battery notice with the current level."""
+        pct = self._hid_listener.current_battery() if self._hid_listener else None
+        self.battery_overlay.trigger(pct if pct is not None else 14, critical=False)
 
     def _profile_colors_active(self) -> bool:
         """True when per-profile colours are enabled and at least one is configured."""
@@ -1410,7 +1604,12 @@ class DisplayManager:
             elif self._last_cursor_pos == (0, 0) and cur_pos != (0, 0):
                 self._last_cursor_pos = cur_pos
 
-            if self.user_preferences.get_preference("afk_enabled"):
+            session_locked = self._poll_session_locked(now_ms)
+            if self.user_preferences.get_preference("afk_enabled") and (session_locked or self._afk_by_lock):
+                # Win+L / lock screen: the user is away. Wins over the in-game suppression,
+                # and lock-screen input (the password prompt) never wakes the hub.
+                self._handle_session_lock(now_ms, cur_pos, session_locked)
+            elif self.user_preferences.get_preference("afk_enabled"):
                 game_blocks_afk = (
                     bool(self.user_preferences.get_preference("afk_disable_in_games"))
                     and self.hardware_monitor.is_fullscreen_game_active()
@@ -1436,23 +1635,8 @@ class DisplayManager:
                     if not self._is_afk:
                         # User is currently active: enter AFK when keyboard & mouse idle time exceeds timeout
                         if idle_ms >= self._afk_timeout_ms:
-                            self._is_afk = True
-                            self._afk_toggled_time = now_ms
-                            self._afk_settled = False
-                            self._afk_settled_time = now_ms + 1500
-                            self._afk_baseline_input_tick = last_input_tick
-                            self._afk_baseline_cursor_pos = cur_pos if cur_pos != (0, 0) else None
-                            with self._frame_lock:
-                                self._last_sent_frame = None
-                            logger.info(f"AFK State changed to: True (idle: {idle_ms}ms >= {self._afk_timeout_ms}ms)")
-                            self._sync_lighting_state()
-                            try:
-                                if self.steelseries_api.send_frame([0] * 640):
-                                    with self._frame_lock:
-                                        self._last_sent_frame = [0] * 640
-                                    self._last_frame_sent_time = time()
-                            except Exception:
-                                pass
+                            self._enter_afk(now_ms, cur_pos, last_input_tick,
+                                            f"idle: {idle_ms}ms >= {self._afk_timeout_ms}ms")
                     else:
                         # User is currently in AFK:
                         if not self._afk_settled:
@@ -1500,6 +1684,7 @@ class DisplayManager:
                                 logger.info(f"AFK State changed to: False (woken by {wake_reason_str})")
                                 self._sync_lighting_state()
             else:
+                self._afk_by_lock = False
                 if self._is_afk:
                     self._is_afk = False
                     self._afk_toggled_time = now_ms
@@ -1526,6 +1711,9 @@ class DisplayManager:
             game_active = self.hardware_monitor.is_fullscreen_game_active()
 
             self._check_keyboard_lock_keys()
+            self._check_low_battery()
+            self._check_night_mode()
+            profile_view = self._profile_oled_view()
 
             if self._is_afk:
                 # AFK: Blank screen (all 640 bytes = 0x00)
@@ -1555,13 +1743,23 @@ class DisplayManager:
             ):
                 img = self.lock_keys_overlay.get_image()
                 frame_data = convert_to_bitmap(img)
-            # Hardware monitor: Insert peek, or the System Stats display rule
-            elif self.hardware_monitor.should_display() or self._system_stats_active(game_active):
+            # Low headset battery notice
+            elif self.battery_overlay.should_display():
+                frame_data = convert_to_bitmap(self.battery_overlay.get_image())
+            # Hardware monitor: Insert peek
+            elif self.hardware_monitor.should_display():
                 img = self.hardware_monitor.get_image()
                 frame_data = convert_to_bitmap(img)
             # Weather hotkey overlay
             elif hasattr(self, "weather") and self._weather_active_time > 0 and (time() - self._weather_active_time) < self._weather_display_secs:
                 img = self.weather.get_image()
+                frame_data = convert_to_bitmap(img)
+            # Per-profile OLED view (Settings -> Display) replaces the default rules below
+            elif profile_view is not None:
+                frame_data = self._profile_view_frame(profile_view)
+            # System Stats display rule
+            elif self._system_stats_active(game_active):
+                img = self.hardware_monitor.get_image()
                 frame_data = convert_to_bitmap(img)
             else:
                 if game_active and self.hardware_monitor.show_fps and self.hardware_monitor.is_game_rendering():
@@ -1589,21 +1787,7 @@ class DisplayManager:
                         self.timer.get_layout_image(center, weather_widget=False)
                     )
                 elif self.state == State.SHOW_PLAYER and self.display_player:
-                    # Use lock with timeout to prevent deadlock hangs
-                    if self._lock.acquire(timeout=0.1):
-                        try:
-                            img = self.player.next_step()
-                        finally:
-                            self._lock.release()
-                    else:
-                        img = None
-                        
-                    if img:
-                        frame_data = convert_to_bitmap(img)
-
-                    # paused threshold (backup check; the logic above already handles this, kept as a safety net)
-                    if self.player.pause_started and (int(time() * 1000) - self.player.pause_started) > self.timer_threshold:
-                        self.state = State.SHOW_CLOCK
+                    frame_data = self._player_frame()
 
             # Send if image changed OR periodically (every 1s when active, every 2s when AFK so the
             # blank [0]*640 frame stays active and prevents GameSense's 60s deinitializer-proc from
@@ -2434,7 +2618,7 @@ class DisplayManager:
                 # The overlay and per-profile colours both need switch detection; the
                 # colours must keep working when the overlay is turned off.
                 overlay_enabled = bool(self.user_preferences.get_preference("show_profile_switch_overlay"))
-                if not overlay_enabled and not self._profile_colors_active():
+                if not overlay_enabled and not self._profile_colors_active() and not self._profile_views_active():
                     sleep(1.0)
                     continue
 

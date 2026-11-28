@@ -71,6 +71,9 @@ class SteelSeriesAPI:
         self._lighting_stopped = False
         self._lighting_bound = False
         self._bound_color = (0, 0, 0)
+        self._bound_zones = None         # (keyboard colour, mouse colour) of the current bind
+        self._afk_devices = (True, True)  # AFK blackout on (keyboard, mouse & other RGB)
+        self._night_mode = False          # scheduled lights-off window
         self._last_lighting_release_ts = 0.0
         self._cleaned_main_game = False
         self._afk_saved_device_configs = {}
@@ -172,6 +175,7 @@ class SteelSeriesAPI:
             self.gg_encrypted_address = ""
             self._lighting_bound = False
             self._bound_color = (0, 0, 0)
+            self._bound_zones = None
             self._last_lighting_release_ts = 0.0
             self._afk_saved_device_configs = {}
             self._afk_saved_mouse_configs = self._afk_saved_device_configs
@@ -223,7 +227,7 @@ class SteelSeriesAPI:
         except Exception as e:
             logger.debug("Engine active config redeploy skipped/failed: %s", e)
 
-    def _bind_lighting_event(self, color=(0, 0, 0), stop_session: bool = True) -> bool:
+    def _bind_lighting_event(self, color=(0, 0, 0), stop_session: bool = True, zones=None) -> bool:
         """
         Register the dedicated AFK_GAME and bind its LIGHTING event for Keyboard,
         Mouse, and RGB zones using the official GameSense API.
@@ -231,6 +235,9 @@ class SteelSeriesAPI:
           mode: "bitmap" when targeting zone: "all".
         - For mice (Rival 5, etc.) and RGB zones, targets exact hardware zones
           with static color [0, 0, 0] to avoid default orange fallbacks.
+        - zones=(keyboard_color, mouse_color) binds the two groups separately; a
+          None colour leaves that group out, so it keeps its native GG lighting
+          (AFK blackout limited to the keyboard or to the mouse).
         - Bound once at startup; toggled strictly via /game_event and /stop_game
           without repetitive register/remove churn (prevents HTTP 429).
         """
@@ -242,54 +249,58 @@ class SteelSeriesAPI:
             "options": {"enabled": True}
         }, ignore_errors=True)
 
-        red, green, blue = self._normalize_rgb(color)
-        static_color = {"red": red, "green": green, "blue": blue}
+        if zones is None:
+            zones = (color, color)
+        keyboard_color = None if zones[0] is None else self._normalize_rgb(zones[0])
+        mouse_color = None if zones[1] is None else self._normalize_rgb(zones[1])
+        if keyboard_color is None and mouse_color is None:
+            return False  # nothing to drive: the caller releases lighting instead
 
-        lighting_handlers = [
-            # For per-key RGB keyboards (Apex 7, Apex Pro, etc.)
-            {
+        lighting_handlers = []
+        if keyboard_color is not None:
+            # For per-key RGB keyboards (Apex 7, Apex Pro, etc.); the colour comes
+            # from the event's frame bitmap.
+            lighting_handlers.append({
                 "device-type": "rgb-per-key-zones",
                 "zone": "all",
                 "mode": "bitmap"
-            },
+            })
+
+        if mouse_color is not None:
+            red, green, blue = mouse_color
+            static_color = {"red": red, "green": green, "blue": blue}
             # Mouse standard zones (wheel, logo)
-            {
-                "device-type": "mouse",
-                "zone": "wheel",
-                "mode": "color",
-                "color": static_color
-            },
-            {
-                "device-type": "mouse",
-                "zone": "logo",
-                "mode": "color",
-                "color": static_color
-            },
-        ]
+            for z in ("wheel", "logo"):
+                lighting_handlers.append({
+                    "device-type": "mouse",
+                    "zone": z,
+                    "mode": "color",
+                    "color": static_color
+                })
 
-        # Multi-zone mouse specific zones (Rival 5 10 zones, Rival 600 8 zones, etc.)
-        for z in ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"):
-            lighting_handlers.append({
-                "device-type": "rgb-10-zone",
-                "zone": z,
-                "mode": "color",
-                "color": static_color
-            })
-            lighting_handlers.append({
-                "device-type": "rgb-zoned-device",
-                "zone": z,
-                "mode": "color",
-                "color": static_color
-            })
+            # Multi-zone mouse specific zones (Rival 5 10 zones, Rival 600 8 zones, etc.)
+            for z in ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"):
+                lighting_handlers.append({
+                    "device-type": "rgb-10-zone",
+                    "zone": z,
+                    "mode": "color",
+                    "color": static_color
+                })
+                lighting_handlers.append({
+                    "device-type": "rgb-zoned-device",
+                    "zone": z,
+                    "mode": "color",
+                    "color": static_color
+                })
 
-        # Other zoned hardware (headsets, single/dual zone mice, mousepads)
-        for general_type in ("rgb-1-zone", "rgb-2-zone", "rgb-3-zone", "rgb-5-zone", "rgb-8-zone", "rgb-12-zone"):
-            lighting_handlers.append({
-                "device-type": general_type,
-                "zone": "one",
-                "mode": "color",
-                "color": static_color
-            })
+            # Other zoned hardware (headsets, single/dual zone mice, mousepads)
+            for general_type in ("rgb-1-zone", "rgb-2-zone", "rgb-3-zone", "rgb-5-zone", "rgb-8-zone", "rgb-12-zone"):
+                lighting_handlers.append({
+                    "device-type": general_type,
+                    "zone": "one",
+                    "mode": "color",
+                    "color": static_color
+                })
 
         ok = self.send_data("/bind_game_event", {
             "game": AFK_GAME,
@@ -299,16 +310,19 @@ class SteelSeriesAPI:
         })
         self._lighting_bound = bool(ok)
         if ok:
-            self._bound_color = (red, green, blue)
+            self._bound_zones = (keyboard_color, mouse_color)
+            self._bound_color = mouse_color if mouse_color is not None else keyboard_color
             # At (re-)registration, stop the session immediately so the normal desktop
             # profile is active until a real transition asks for the AFK blackout or
             # the user color. Re-binds right before a LIGHTING event skip this, or the
             # native GG lighting would flash between the bind and the event.
             if stop_session:
                 self.send_data("/stop_game", {"game": AFK_GAME}, ignore_errors=True)
-            logger.info(
-                "Bound LIGHTING event on %s (RGB color %s)", AFK_GAME, (red, green, blue)
-            )
+            if keyboard_color == mouse_color:
+                logger.info("Bound LIGHTING event on %s (RGB color %s)", AFK_GAME, keyboard_color)
+            else:
+                logger.info("Bound LIGHTING event on %s (keyboard %s, mouse & other RGB %s)",
+                            AFK_GAME, keyboard_color or "GG lighting", mouse_color or "GG lighting")
         return bool(ok)
 
     def _blackout_device_configs(self) -> bool:
@@ -416,10 +430,12 @@ class SteelSeriesAPI:
             }
         })
 
-    def _ensure_lighting_bound(self, color) -> bool:
-        if getattr(self, "_lighting_bound", False) and getattr(self, "_bound_color", None) == tuple(color):
+    def _ensure_lighting_bound(self, zones) -> bool:
+        """Re-bind only when the (keyboard, mouse) colours of the bind change."""
+        zones = tuple(None if c is None else self._normalize_rgb(c) for c in zones)
+        if getattr(self, "_lighting_bound", False) and getattr(self, "_bound_zones", None) == zones:
             return True
-        return bool(self._bind_lighting_event(tuple(color), stop_session=False))
+        return bool(self._bind_lighting_event(stop_session=False, zones=zones))
 
     def _send_lighting_event(self, value: int, color) -> bool:
         red, green, blue = self._normalize_rgb(color)
@@ -443,16 +459,56 @@ class SteelSeriesAPI:
     _RELEASE_REDEPLOY_DELAY = 2.0   # let GG finish a profile deploy before redeploying
     _AFK_HEARTBEAT_INTERVAL = 20.0  # AFK_GAME deinitializes after 60 s without activity
 
+    _BLACK = (0, 0, 0)
+
     def _desired_target_locked(self):
-        if not self._lighting_active:
+        if self._night_mode:
             return ("black",)
-        if self._rgb_enabled and (self._rgb_color != (0, 0, 0) or self._rgb_black_off):
-            return ("color", self._rgb_color)
-        return ("released",)
+        user = None  # None = the device keeps its native GG lighting
+        if self._rgb_enabled and (self._rgb_color != self._BLACK or self._rgb_black_off):
+            user = self._rgb_color
+        if not self._lighting_active:
+            # AFK: black on the selected devices, the normal state on the others
+            keyboard = self._BLACK if self._afk_devices[0] else user
+            mouse = self._BLACK if self._afk_devices[1] else user
+            return self._target_for(keyboard, mouse)
+        return ("color", user) if user is not None else ("released",)
+
+    @classmethod
+    def _target_for(cls, keyboard, mouse):
+        if keyboard is None and mouse is None:
+            return ("released",)
+        if keyboard == mouse:
+            return ("black",) if keyboard == cls._BLACK else ("color", keyboard)
+        return ("zones", keyboard, mouse)
 
     def _owns_lighting(self) -> bool:
         target = self._applied_target
-        return target is not None and target[0] in ("black", "color")
+        return target is not None and target[0] in ("black", "color", "zones")
+
+    def set_afk_devices(self, keyboard: bool = True, mouse: bool = True) -> bool:
+        """Which devices the AFK blackout turns off: keyboard and/or mouse & other RGB."""
+        devices = (bool(keyboard), bool(mouse))
+        with self._lighting_lock:
+            if devices != self._afk_devices:
+                self._afk_devices = devices
+                self._lighting_seq += 1
+            pending = self._desired_target_locked() != self._applied_target
+        if pending:
+            self._lighting_wakeup.set()
+        return True
+
+    def set_night_mode(self, enabled: bool) -> bool:
+        """Scheduled lights-off: black on all devices while enabled (transitions only)."""
+        with self._lighting_lock:
+            if self._night_mode != bool(enabled):
+                self._night_mode = bool(enabled)
+                self._lighting_seq += 1
+                self._release_redeploy = True
+            pending = self._desired_target_locked() != self._applied_target
+        if pending:
+            self._lighting_wakeup.set()
+        return True
 
     def set_lighting(self, active: bool) -> bool:
         """
@@ -505,12 +561,18 @@ class SteelSeriesAPI:
     def _apply_lighting_target(self, target, redeploy: bool) -> bool:
         kind = target[0]
         if kind == "black":
-            self._ensure_lighting_bound((0, 0, 0))
-            return self._send_lighting_event(0, (0, 0, 0))
+            self._ensure_lighting_bound((self._BLACK, self._BLACK))
+            return self._send_lighting_event(0, self._BLACK)
         if kind == "color":
             color = target[1]
-            self._ensure_lighting_bound(color)
+            self._ensure_lighting_bound((color, color))
             return self._send_lighting_event(1, color)
+        if kind == "zones":
+            keyboard, mouse = target[1], target[2]
+            self._ensure_lighting_bound((keyboard, mouse))
+            # The keyboard colour travels in the frame bitmap, the mouse colour is
+            # static in its handlers; an unbound group keeps its GG lighting.
+            return self._send_lighting_event(0, keyboard if keyboard is not None else self._BLACK)
         return self.release_lighting_to_gg(force=True, redeploy=redeploy)
 
     def _apply_pending_lighting(self) -> bool:
@@ -521,7 +583,11 @@ class SteelSeriesAPI:
                 if target == self._applied_target:
                     return True
                 redeploy_now = self._release_redeploy
+                previous = self._applied_target
+            logger.debug("Lighting transition: %s -> %s%s", previous, target,
+                         "" if target != ("released",) or redeploy_now else " (redeploy deferred)")
             if not self._apply_lighting_target(target, redeploy_now):
+                logger.debug("Lighting transition to %s failed", target)
                 return False
             with self._lighting_lock:
                 self._applied_target = target
@@ -545,7 +611,9 @@ class SteelSeriesAPI:
             # A LIGHTING event was just applied: it restarted GG's deinitialize timer.
             return now + self._AFK_HEARTBEAT_INTERVAL
         if now >= next_heartbeat:
-            self.send_data("/game_heartbeat", {"game": AFK_GAME}, ignore_errors=True)
+            ok = self.send_data("/game_heartbeat", {"game": AFK_GAME}, ignore_errors=True)
+            applied = self._applied_target  # may be reset to None by a re-registration
+            logger.debug("%s heartbeat (%s)%s", AFK_GAME, applied[0] if applied else "?", "" if ok else " FAILED")
             return now + self._AFK_HEARTBEAT_INTERVAL
         return next_heartbeat
 
@@ -574,6 +642,7 @@ class SteelSeriesAPI:
                             and self._desired_target_locked() == ("released",)
                         )
                     if still_released:
+                        logger.debug("Deferred native-config redeploy after a profile switch")
                         self._redeploy_engine_active_configs()
 
                 if self._apply_pending_lighting():

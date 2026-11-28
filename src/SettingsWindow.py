@@ -19,6 +19,8 @@ from src.UserPreferences import UserPreferences
 from src.utils import set_startup, is_startup_enabled, fetch_app_data_path as f_app_data
 from src.updater import is_update_available
 from src.ExtensionReceiver import extension_storage
+from src.gg_profiles import fetch_profile_names, normalize_rgb
+from src.i18n import translate, resolve_language
 
 # --- THEME CONSTANTS ---
 class Colors:
@@ -57,6 +59,18 @@ def _parse_port(raw, default):
     except (TypeError, ValueError):
         return default
     return port if 0 < port < 65536 else default
+
+
+def _normalize_hhmm(raw, default):
+    """'7:5' / '7.05' -> '07:05'; anything that is not a time -> default."""
+    try:
+        hours, minutes = str(raw).strip().replace(".", ":").split(":")
+        hours, minutes = int(hours), int(minutes)
+        if 0 <= hours < 24 and 0 <= minutes < 60:
+            return "%02d:%02d" % (hours, minutes)
+    except (TypeError, ValueError):
+        pass
+    return default
 
 
 def _is_running_as_admin() -> bool:
@@ -194,17 +208,32 @@ class SettingsGUI:
     DROPDOWN_MAPS = {
         "spotify_fetch_delay": {"1s (Fast)": "1", "2s (Default)": "2", "3s": "3", "5s": "5", "10s": "10"},
         "hw_polling_interval": {"500ms": "500", "1s (Default)": "1000", "2s": "2000", "5s": "5000"},
+        # Languages are listed in their own names, so they need no translation.
         "oled_language": {
             "English (EN)": "EN",
-            "Polish (PL)": "PL",
-            "German (DE)": "DE",
-            "Spanish (ES)": "ES",
-            "French (FR)": "FR",
-            "Italian (IT)": "IT",
-            "Portuguese (PT)": "PT",
-            "Turkish (TR)": "TR",
-            "Dutch (NL)": "NL",
+            "Polski (PL)": "PL",
+            "Deutsch (DE)": "DE",
+            "Español (ES)": "ES",
+            "Français (FR)": "FR",
+            "Italiano (IT)": "IT",
+            "Português (PT)": "PT",
+            "Türkçe (TR)": "TR",
+            "Nederlands (NL)": "NL",
         },
+        "ui_language": {
+            "Auto (Windows)": "Auto",
+            "English": "EN",
+            "Polski": "PL",
+            "Deutsch": "DE",
+            "Español": "ES",
+            "Français": "FR",
+            "Italiano": "IT",
+            "Português": "PT",
+            "Türkçe": "TR",
+            "Nederlands": "NL",
+        },
+        "clock_style": {"Standard": "Standard", "Big Timer": "Big Timer", "Date Focused": "Date Focused", "Analog": "Analog"},
+        "player_style": {"Standard": "Standard", "Compact": "Compact", "Centered": "Centered", "Ticker": "Ticker", "Minimal": "Minimal"},
         "weather_aqi_region": {
             "Auto (By City)": "Auto",
             "Europe (EU - CAQI)": "EU",
@@ -235,6 +264,21 @@ class SettingsGUI:
         "Alt_L", "Alt_R", "Win_L", "Win_R", "Super_L", "Super_R",
     }
 
+    # Per-profile colour modes on the Lighting page. Default = no entry in
+    # profile_colors (global colour, or GG's own lighting); Lights Off = [0, 0, 0].
+    PROFILE_MODE_DEFAULT = "Default"
+    PROFILE_MODE_CUSTOM = "Custom Colour"
+    PROFILE_MODE_OFF = "Lights Off"
+    PROFILE_MODES = (PROFILE_MODE_DEFAULT, PROFILE_MODE_CUSTOM, PROFILE_MODE_OFF)
+
+    # Per-profile OLED views (keys match DisplayManager.PROFILE_VIEWS)
+    VIEW_DEFAULT = "default"
+    VIEW_KEYS = ("clock", "stats", "player", "weather", "empty")
+    VIEW_LABELS = {
+        "default": "Default", "clock": "Clock", "stats": "System Stats",
+        "player": "Music Player", "weather": "Weather", "empty": "Empty",
+    }
+
     def __init__(self, prefs, on_save=None, manager=None):
         self.prefs = prefs
         self.on_save = on_save
@@ -249,6 +293,40 @@ class SettingsGUI:
         self.current_page = None
         self.pages = {}
         self.nav_buttons = {}
+        # Lighting page widgets (created in _create_lighting_page)
+        self._profile_list = None
+        self._profile_status_var = None
+        self._new_profile_var = None
+        self._default_swatch = None
+        self._profile_rows = {}
+        self._profile_fetch_running = False
+        self._view_list = None
+        # Settings window language (Auto = Windows display language, English fallback)
+        self.lang = resolve_language(prefs.get_preference("ui_language") if prefs else None)
+        self.dropdown_maps = {}
+
+    # Labels of the "Language" dropdown that are proper names and never translated
+    _UNTRANSLATED_LABELS = frozenset(
+        list(DROPDOWN_MAPS["oled_language"]) + [k for k in DROPDOWN_MAPS["ui_language"] if k != "Auto (Windows)"]
+    )
+
+    def _t(self, text, **kwargs):
+        """Translate a Settings text (English source string) into the window language."""
+        prefix = ""
+        if text.startswith("  └ "):
+            prefix, text = "  └ ", text[4:]
+        return prefix + translate(text, self.lang, **kwargs)
+
+    def _build_dropdown_maps(self):
+        """Translated label -> stored value, per dropdown preference."""
+        self.dropdown_maps = {
+            key: {(label if label in self._UNTRANSLATED_LABELS else self._t(label)): value
+                  for label, value in mapping.items()}
+            for key, mapping in self.DROPDOWN_MAPS.items()
+        }
+
+    def _dropdown_labels(self, key):
+        return list(self.dropdown_maps[key].keys())
 
     def show(self):
         self.root = tk.Tk()
@@ -293,6 +371,12 @@ class SettingsGUI:
                 self.pages.clear()
                 self.nav_buttons.clear()
                 self.mock_status_var = None
+                # Tk variables must be released on this (the Tk) thread
+                self._profile_rows = {}
+                self._profile_status_var = None
+                self._new_profile_var = None
+                self._profile_list = None
+                self._default_swatch = None
                 self.update_btn_text = None
                 self.update_btn = None
                 self.discord_btn = None
@@ -318,13 +402,13 @@ class SettingsGUI:
         sidebar.pack_propagate(False)
         
         nav_items = [
-            ("General", "⚙️"), ("Display", "📺"), ("AFK Mode", "💤"),
+            ("General", "⚙️"), ("Display", "📺"), ("Lighting", "💡"), ("AFK Mode", "💤"),
             ("Multimedia", "🎵"), ("Hotkeys", "⌨️"), ("Advanced", "🔧"), 
             ("Backups", "💾"), ("Logs", "📄")
         ]
         
         for name, icon in nav_items:
-            btn = SidebarButton(sidebar, name, icon, lambda n=name: self._switch_page(n), is_selected=(name=="General"))
+            btn = SidebarButton(sidebar, self._t(name), icon, lambda n=name: self._switch_page(n), is_selected=(name=="General"))
             btn.pack(fill="x")
             self.nav_buttons[name] = btn
             
@@ -333,7 +417,7 @@ class SettingsGUI:
 
         tk.Label(
             sidebar,
-            text=f"v{__version__} • Author: gizmous\nOriginal: 0z-zy / Firewee",
+            text=self._t("v{version} • Author: gizmous\nOriginal: 0z-zy / Firewee", version=__version__),
             font=("Segoe UI", 8),
             bg=Colors.SIDEBAR,
             fg=Colors.TEXT_DIM,
@@ -341,7 +425,7 @@ class SettingsGUI:
             wraplength=160,
         ).pack(fill="x", padx=8, pady=(0, 4))
         
-        save_btn = tk.Button(sidebar, text="SAVE", font=FONT_SUBHEADER,
+        save_btn = tk.Button(sidebar, text=self._t("SAVE"), font=FONT_SUBHEADER,
                              bg=Colors.ACCENT_PRIMARY, fg="#000000",
                              activebackground=Colors.ACCENT_HOVER, activeforeground="#000000",
                              relief="flat", cursor="hand2", command=self._save_all)
@@ -385,15 +469,33 @@ class SettingsGUI:
         self.root.update()
         self._switch_page("General")
 
+    def _rebuild_ui(self, lang):
+        """Rebuild the whole window in another language (after SAVE)."""
+        self.lang = lang
+        page = self.current_page or "General"
+        for child in self.root.winfo_children():
+            child.destroy()
+        self.pages = {}
+        self.nav_buttons = {}
+        self._profile_status_var = None
+        self._profiles_requested = False
+        self._build_layout()
+        if page in self.pages:
+            self._switch_page(page)
+
     def _display_for(self, key, value):
         """Map a stored raw value to its dropdown display label."""
-        for disp, val in self.DROPDOWN_MAPS.get(key, {}).items():
+        for disp, val in self.dropdown_maps.get(key, {}).items():
             if val == str(value):
                 return disp
         return str(value)
 
     def _init_variables(self):
-        self.vars["clock_style"] = tk.StringVar(value=self.prefs.get_preference("clock_style") or "Standard")
+        self._build_dropdown_maps()
+        self.vars["ui_language"] = tk.StringVar(
+            value=self._display_for("ui_language", self.prefs.get_preference("ui_language") or "Auto"))
+        self.vars["clock_style"] = tk.StringVar(
+            value=self._display_for("clock_style", self.prefs.get_preference("clock_style") or "Standard"))
         self.vars["display_seconds"] = tk.BooleanVar(value=bool(self.prefs.get_preference("display_seconds")))
         initial_lang = self.prefs.get_preference("oled_language") or (
             "PL" if self.prefs.get_preference("use_polish_days") else "EN"
@@ -401,7 +503,8 @@ class SettingsGUI:
         self.vars["oled_language"] = tk.StringVar(value=self._display_for("oled_language", initial_lang))
         self.vars["run_on_start"] = tk.BooleanVar(value=is_startup_enabled())
         self.vars["date_format"] = tk.BooleanVar(value=(str(self.prefs.get_preference("date_format")) == "24"))
-        self.vars["player_style"] = tk.StringVar(value=self.prefs.get_preference("player_style") or "Standard")
+        self.vars["player_style"] = tk.StringVar(
+            value=self._display_for("player_style", self.prefs.get_preference("player_style") or "Standard"))
         self.vars["display_timer"] = tk.BooleanVar(value=bool(self.prefs.get_preference("display_timer")))
         self.vars["display_player"] = tk.BooleanVar(value=bool(self.prefs.get_preference("display_player")))
         self.vars["display_hw_monitor"] = tk.BooleanVar(value=bool(self.prefs.get_preference("display_hw_monitor")))
@@ -443,36 +546,77 @@ class SettingsGUI:
         afk_game_pref = self.prefs.get_preference("afk_disable_in_games")
         self.vars["afk_disable_in_games"] = tk.BooleanVar(value=afk_game_pref if afk_game_pref is not None else True)
         self.vars["afk_timeout_minutes"] = tk.StringVar(value=str(self.prefs.get_preference("afk_timeout_minutes") or "5"))
+        lock_pref = self.prefs.get_preference("afk_on_lock")
+        self.vars["afk_on_lock"] = tk.BooleanVar(value=lock_pref if lock_pref is not None else True)
+        for key in ("afk_lights_keyboard", "afk_lights_mouse"):
+            pref = self.prefs.get_preference(key)
+            self.vars[key] = tk.BooleanVar(value=pref if pref is not None else True)
+        self.vars["night_mode_enabled"] = tk.BooleanVar(value=bool(self.prefs.get_preference("night_mode_enabled")))
+        self.vars["night_mode_start"] = tk.StringVar(value=str(self.prefs.get_preference("night_mode_start") or "23:00"))
+        self.vars["night_mode_end"] = tk.StringVar(value=str(self.prefs.get_preference("night_mode_end") or "07:00"))
+        self._profile_view_state = {}  # profile name -> view key (no entry = default rules)
+        stored_views = self.prefs.get_preference("profile_oled_views") or {}
+        if isinstance(stored_views, dict):
+            for name, view in stored_views.items():
+                if name and view in self.VIEW_KEYS:
+                    self._profile_view_state[str(name)] = view
+        self._view_rows = {}
+        low_batt_pref = self.prefs.get_preference("low_battery_warning")
+        self.vars["low_battery_warning"] = tk.BooleanVar(value=low_batt_pref if low_batt_pref is not None else True)
         self.vars["show_profile_switch_overlay"] = tk.BooleanVar(value=bool(self.prefs.get_preference("show_profile_switch_overlay")))
         self.vars["profile_switch_display_time"] = tk.StringVar(value=str(self.prefs.get_preference("profile_switch_display_time") or "3.5"))
         self.vars["show_lock_keys_overlay"] = tk.BooleanVar(value=bool(self.prefs.get_preference("show_lock_keys_overlay")))
         self.vars["lock_keys_overlay_duration"] = tk.StringVar(value=str(self.prefs.get_preference("lock_keys_overlay_duration") or "1.8"))
         self.vars["show_lock_keys_clock"] = tk.BooleanVar(value=bool(self.prefs.get_preference("show_lock_keys_clock")))
+        # Lighting page: rgb_color / profile_colors are not Tk variables (a list and a
+        # dict); they are kept here and written by _collect_lighting_prefs().
+        self.vars["rgb_enabled"] = tk.BooleanVar(value=bool(self.prefs.get_preference("rgb_enabled")))
+        lighting_pref = self.prefs.get_preference("profile_lighting_enabled")
+        self.vars["profile_lighting_enabled"] = tk.BooleanVar(value=lighting_pref if lighting_pref is not None else True)
+        self._rgb_color = (
+            normalize_rgb(self.prefs.get_preference("rgb_color"))
+            or list(UserPreferences.DEFAULT["rgb_color"])
+        )
+        self._profile_state = {}   # profile name -> {"mode": PROFILE_MODE_*, "color": [r, g, b]}
+        stored = self.prefs.get_preference("profile_colors") or {}
+        if isinstance(stored, dict):
+            for name, value in stored.items():
+                color = normalize_rgb(value)
+                if name and color is not None:
+                    mode = self.PROFILE_MODE_OFF if color == [0, 0, 0] else self.PROFILE_MODE_CUSTOM
+                    self._profile_state[str(name)] = {"mode": mode, "color": color}
+        self._gg_profile_names = []
+        self._active_profile = getattr(self.manager, "_active_profile_name", None)
+        self._profiles_requested = False
+        self._profile_queue = queue.Queue()
+        self._profile_rows = {}
 
     def _create_pages(self):
         # General
         p_gen = tk.Frame(self.content_area, bg=Colors.CONTENT)
         self._header(p_gen, "⚙️ General Settings")
-        self._dropdown_row(p_gen, "Clock Design", self.vars["clock_style"], ["Standard", "Big Timer", "Date Focused", "Analog"])
+        self._dropdown_row(p_gen, "Settings Language", self.vars["ui_language"], self._dropdown_labels("ui_language"), width=18)
+        self._dropdown_row(p_gen, "Clock Design", self.vars["clock_style"], self._dropdown_labels("clock_style"))
         self._toggle_row(p_gen, "Use 24-Hour Format", self.vars["date_format"])
         self._toggle_row(p_gen, "Show Seconds", self.vars["display_seconds"])
         self._dropdown_row(
             p_gen,
             "OLED Language (Days & Weather)",
             self.vars["oled_language"],
-            list(self.DROPDOWN_MAPS["oled_language"].keys()),
+            self._dropdown_labels("oled_language"),
             width=18,
         )
         tk.Frame(p_gen, bg=Colors.CONTENT, height=10).pack()
         self._toggle_row(p_gen, "Run on Start", self.vars["run_on_start"])
         tk.Frame(p_gen, bg=Colors.CONTENT, height=20).pack()
         self._header(p_gen, "✨ Software Update")
-        self.update_btn_text = tk.StringVar(value="Check for Updates")
+        self.update_btn_text = tk.StringVar(value=self._t("Check for Updates"))
         self.update_btn = tk.Button(p_gen, textvariable=self.update_btn_text, font=FONT_SUBHEADER, bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, relief="flat", cursor="hand2", padx=20, pady=5, command=self._check_updates)
         self.update_btn.pack(anchor="w", padx=5)
         tk.Label(
             p_gen,
-            text=f"Version: v{__version__}  •  Author: gizmous\nOriginal project: 0z-zy (based on Firewee)",
+            text=self._t("Version: v{version}  •  Author: gizmous\nOriginal project: 0z-zy (based on Firewee)",
+                         version=__version__),
             font=FONT_SMALL,
             bg=Colors.CONTENT,
             fg=Colors.TEXT_DIM,
@@ -487,7 +631,7 @@ class SettingsGUI:
         self._header(p_disp, "📺 Display Features")
         self._toggle_row(p_disp, "Enable Clock", self.vars["display_timer"], command=lambda: self._clock_stats_toggle("display_timer"))
         self._toggle_row(p_disp, "Enable Music Info", self.vars["display_player"])
-        self._dropdown_row(p_disp, "Player Style", self.vars["player_style"], ["Standard", "Compact", "Centered", "Ticker", "Minimal"])
+        self._dropdown_row(p_disp, "Player Style", self.vars["player_style"], self._dropdown_labels("player_style"))
         self._toggle_row(p_disp, "Always Show System Stats", self.vars["display_hw_monitor"], command=lambda: self._clock_stats_toggle("display_hw_monitor"))
         self._toggle_row(
             p_disp,
@@ -497,7 +641,7 @@ class SettingsGUI:
         )
         tk.Label(
             p_disp,
-            text=(
+            text=self._t(
                 "ℹ Clock and \"Always Show System Stats\" can both be on only with Auto-switch enabled: "
                 "System Stats appear while gaming and the clock outside games. Without Auto-switch, "
                 "System Stats are shown all the time, so the clock is turned off."
@@ -518,18 +662,33 @@ class SettingsGUI:
             )
             fps_note_fg = Colors.WARNING
         tk.Label(
-            p_disp, text=fps_note, font=FONT_SMALL, fg=fps_note_fg, bg=Colors.CONTENT,
+            p_disp, text=self._t(fps_note), font=FONT_SMALL, fg=fps_note_fg, bg=Colors.CONTENT,
             anchor="w", justify="left", wraplength=420,
         ).pack(fill="x", anchor="w", padx=15, pady=(0, 4))
         self._toggle_row(p_disp, "Show Headset Battery on Clock (needs HID Sync)", self.vars["show_headset_battery"])
         self._toggle_row(p_disp, "  └ Show Battery Percentage Number", self.vars["show_battery_percent"])
+        self._toggle_row(p_disp, "  └ Warn on OLED when Battery Is Low (15% / 5%)", self.vars["low_battery_warning"])
+        battery_btn_row = tk.Frame(p_disp, bg=Colors.CONTENT)
+        battery_btn_row.pack(fill="x", pady=(4, 4))
+        tk.Button(
+            battery_btn_row,
+            text=self._t("🔋 Test Low Battery Warning"),
+            bg=Colors.CARD_BG,
+            fg=Colors.TEXT_MAIN,
+            font=FONT_BODY,
+            relief="flat",
+            cursor="hand2",
+            padx=12,
+            pady=4,
+            command=self._test_low_battery,
+        ).pack(side="left", padx=(5, 0))
         available_gpus = ["Auto"]
         try:
             from src.HardwareMonitor import _lhm_worker
             available_gpus += _lhm_worker.get_available_gpus()
         except: pass
         self._dropdown_row(p_disp, "Selected GPU", self.vars["selected_gpu"], available_gpus)
-        self._dropdown_row(p_disp, "HW Polling Rate", self.vars["hw_polling_interval"], ["500ms", "1s (Default)", "2s", "5s"])
+        self._dropdown_row(p_disp, "HW Polling Rate", self.vars["hw_polling_interval"], self._dropdown_labels("hw_polling_interval"))
         
         tk.Frame(p_disp, bg=Colors.CONTENT, height=10).pack()
         self._header(p_disp, "🌦️ Weather & Clock Left Widget")
@@ -545,7 +704,7 @@ class SettingsGUI:
             p_disp,
             "AQI Region / Standard",
             self.vars["weather_aqi_region"],
-            list(self.DROPDOWN_MAPS["weather_aqi_region"].keys()),
+            self._dropdown_labels("weather_aqi_region"),
             width=24,
         )
         self._entry_row(p_disp, "Hotkey Display Time (s)", self.vars["weather_display_time"], width=10)
@@ -558,7 +717,7 @@ class SettingsGUI:
         prof_btn_row.pack(fill="x", pady=(8, 0))
         tk.Button(
             prof_btn_row,
-            text="🎯 Test Profile Overlay Now",
+            text=self._t("🎯 Test Profile Overlay Now"),
             bg=Colors.CARD_BG,
             fg=Colors.TEXT_MAIN,
             font=FONT_BODY,
@@ -570,6 +729,18 @@ class SettingsGUI:
         ).pack(side="left", padx=(5, 0))
 
         tk.Frame(p_disp, bg=Colors.CONTENT, height=10).pack()
+        self._header(p_disp, "🖥️ Per-Profile OLED View")
+        self._note(
+            p_disp,
+            "Choose what the OLED shows while a SteelSeries GG profile is active. Default keeps the "
+            "rules above; volume, profile, lock-key and battery notices still appear on top.",
+        )
+        self._profile_status_row(p_disp)
+        self._view_list = tk.Frame(p_disp, bg=Colors.CONTENT)
+        self._view_list.pack(fill="x")
+        self._render_view_rows()
+
+        tk.Frame(p_disp, bg=Colors.CONTENT, height=10).pack()
         self._header(p_disp, "⌨️ Keyboard Lock Keys Indicators")
         self._toggle_row(p_disp, "Show Caps / Num / Scroll Lock Overlay", self.vars["show_lock_keys_overlay"])
         self._entry_row(p_disp, "Lock Overlay Duration (s)", self.vars["lock_keys_overlay_duration"], width=10)
@@ -578,7 +749,7 @@ class SettingsGUI:
         lock_btn_row.pack(fill="x", pady=(8, 0))
         tk.Button(
             lock_btn_row,
-            text="⌨️ Test Lock Keys Overlay Now",
+            text=self._t("⌨️ Test Lock Keys Overlay Now"),
             bg=Colors.CARD_BG,
             fg=Colors.TEXT_MAIN,
             font=FONT_BODY,
@@ -590,17 +761,25 @@ class SettingsGUI:
         ).pack(side="left", padx=(5, 0))
         self.pages["Display"] = p_disp
 
+        # Lighting
+        p_light = tk.Frame(self.content_area, bg=Colors.CONTENT)
+        self._create_lighting_page(p_light)
+        self.pages["Lighting"] = p_light
+
         # AFK Mode
         p_afk = tk.Frame(self.content_area, bg=Colors.CONTENT)
         self._header(p_afk, "💤 Idle / AFK Mode")
         self._toggle_row(p_afk, "Enable OLED, Keyboard & Mouse Dimming on Idle", self.vars["afk_enabled"])
         self._toggle_row(p_afk, "Disable Idle / AFK Mode During Games", self.vars["afk_disable_in_games"])
+        self._toggle_row(p_afk, "Enter AFK Immediately when the PC Is Locked (Win+L)", self.vars["afk_on_lock"])
+        self._toggle_row(p_afk, "Turn Off Keyboard Lighting in AFK", self.vars["afk_lights_keyboard"])
+        self._toggle_row(p_afk, "Turn Off Mouse & Other RGB Lighting in AFK", self.vars["afk_lights_mouse"])
         self._entry_row(p_afk, "Idle Timeout (minutes)", self.vars["afk_timeout_minutes"], width=10)
         afk_btn_row = tk.Frame(p_afk, bg=Colors.CONTENT)
         afk_btn_row.pack(fill="x", pady=(8, 0))
         tk.Button(
             afk_btn_row,
-            text="🌙 Test AFK Mode Now (1.5s delay)",
+            text=self._t("🌙 Test AFK Mode Now (1.5s delay)"),
             bg=Colors.CARD_BG,
             fg=Colors.TEXT_MAIN,
             font=FONT_BODY,
@@ -612,7 +791,7 @@ class SettingsGUI:
         ).pack(side="left", padx=(5, 0))
         tk.Label(
             p_afk,
-            text=(
+            text=self._t(
                 "Turns off the 128×40 OLED screen, keyboard RGB, and mouse RGB after the configured "
                 "inactivity timeout, and automatically restores your active SteelSeries GG profile upon "
                 "any mouse, keyboard, or controller activity."
@@ -624,6 +803,13 @@ class SettingsGUI:
             justify="left",
             wraplength=420,
         ).pack(fill="x", anchor="w", padx=5, pady=(12, 0))
+
+        tk.Frame(p_afk, bg=Colors.CONTENT, height=14).pack()
+        self._header(p_afk, "🌙 Night Mode")
+        self._toggle_row(p_afk, "Turn Keyboard & Mouse Lighting Off at Night", self.vars["night_mode_enabled"])
+        self._entry_row(p_afk, "From (HH:MM)", self.vars["night_mode_start"], width=8)
+        self._entry_row(p_afk, "Until (HH:MM)", self.vars["night_mode_end"], width=8)
+        self._note(p_afk, "The OLED keeps working; only the lighting goes dark during these hours.")
         self.pages["AFK Mode"] = p_afk
 
         # Multimedia (Spotify + Player Layout Adjustments)
@@ -634,14 +820,14 @@ class SettingsGUI:
         self._entry_row(p_media, "Spotify Client Secret", self.vars["spotify_client_secret"], width=25, show="*")
         self._entry_row(p_media, "Redirect URI", self.vars["spotify_redirect_uri"], width=25)
         self._entry_row(p_media, "Connection Port", self.vars["local_port"])
-        self._dropdown_row(p_media, "Polling Rate", self.vars["spotify_fetch_delay"], ["1s (Fast)", "2s (Default)", "3s", "5s", "10s"])
+        self._dropdown_row(p_media, "Polling Rate", self.vars["spotify_fetch_delay"], self._dropdown_labels("spotify_fetch_delay"))
         tk.Frame(p_media, bg=Colors.CONTENT, height=12).pack()
         self._header(p_media, "📐 Player Layout Adjustments")
         self._entry_row(p_media, "Scrollbar Margin (px)", self.vars["scrollbar_padding"])
         self._entry_row(p_media, "Text Indentation (px)", self.vars["text_padding_left"])
         tk.Label(
             p_media,
-            text=(
+            text=self._t(
                 "Applies to the Standard music player layout: Scrollbar Margin adjusts horizontal "
                 "padding of the bottom progress bar (default: 2 px); Text Indentation adjusts the left "
                 "offset of track title & artist next to the media icon (default: 30 px)."
@@ -686,7 +872,7 @@ class SettingsGUI:
         mock_btn_row.pack(fill="x", pady=(4, 4))
         tk.Button(
             mock_btn_row,
-            text="🎤 Test Mic Mute on OLED",
+            text=self._t("🎤 Test Mic Mute on OLED"),
             bg=Colors.CARD_BG,
             fg=Colors.TEXT_MAIN,
             font=FONT_BODY,
@@ -698,7 +884,7 @@ class SettingsGUI:
         ).pack(side="left", padx=(0, 6))
         tk.Button(
             mock_btn_row,
-            text="🔇 Test Deafen on OLED",
+            text=self._t("🔇 Test Deafen on OLED"),
             bg=Colors.CARD_BG,
             fg=Colors.TEXT_MAIN,
             font=FONT_BODY,
@@ -723,10 +909,10 @@ class SettingsGUI:
         self._entry_row(p_adv, "Discord Port", self.vars["discord_local_port"], width=25)
         discord_btn_row = tk.Frame(p_adv, bg=Colors.CONTENT)
         discord_btn_row.pack(pady=10)
-        self.discord_btn = tk.Button(discord_btn_row, text="🔗 Connect Discord", bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, font=FONT_BODY, relief="flat", cursor="hand2", padx=12, pady=4, command=self._authorize_discord_action)
+        self.discord_btn = tk.Button(discord_btn_row, text=self._t("🔗 Connect Discord"), bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, font=FONT_BODY, relief="flat", cursor="hand2", padx=12, pady=4, command=self._authorize_discord_action)
         self.discord_btn.pack(side="left", padx=5)
-        tk.Button(discord_btn_row, text="🌐 Developer Portal", bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, font=FONT_BODY, relief="flat", cursor="hand2", padx=10, pady=4, command=self._open_discord_portal).pack(side="left", padx=5)
-        tk.Button(discord_btn_row, text="📋 Copy Redirect URI", bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, font=FONT_BODY, relief="flat", cursor="hand2", padx=10, pady=4, command=self._copy_discord_redirect_uri).pack(side="left", padx=5)
+        tk.Button(discord_btn_row, text=self._t("🌐 Developer Portal"), bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, font=FONT_BODY, relief="flat", cursor="hand2", padx=10, pady=4, command=self._open_discord_portal).pack(side="left", padx=5)
+        tk.Button(discord_btn_row, text=self._t("📋 Copy Redirect URI"), bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, font=FONT_BODY, relief="flat", cursor="hand2", padx=10, pady=4, command=self._copy_discord_redirect_uri).pack(side="left", padx=5)
         self.pages["Advanced"] = p_adv
 
         # Backups
@@ -739,18 +925,307 @@ class SettingsGUI:
         self._header(p_logs, "📄 Application Logs")
         tools = tk.Frame(p_logs, bg=Colors.CONTENT)
         tools.pack(fill="x", pady=10)
-        tk.Button(tools, text="🔄 Refresh", command=self._refresh_logs, bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, relief="flat").pack(side="left", padx=5)
-        tk.Button(tools, text="📂 Open Folder", command=self._open_log_folder, bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, relief="flat").pack(side="left")
+        tk.Button(tools, text=self._t("🔄 Refresh"), command=self._refresh_logs, bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, relief="flat").pack(side="left", padx=5)
+        tk.Button(tools, text=self._t("📂 Open Folder"), command=self._open_log_folder, bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, relief="flat").pack(side="left")
         self.log_text = tk.Text(p_logs, bg=Colors.INPUT_BG, fg=Colors.TEXT_MAIN, font=("Consolas", 9), state="disabled", height=20)
         self.log_text.pack(fill="both", expand=True)
         self.pages["Logs"] = p_logs
+
+    # ------------------------------------------------------------------ Lighting page
+    def _create_lighting_page(self, p):
+        self._header(p, "💡 Lighting Colours")
+        tk.Label(
+            p,
+            text=self._t(
+                "By default your keyboard and mouse keep the lighting of your SteelSeries GG profile. "
+                "A colour set here is applied by the hub instead (through GameSense). "
+                "The AFK blackout always takes priority."
+            ),
+            font=FONT_SMALL, fg=Colors.TEXT_DIM, bg=Colors.CONTENT,
+            anchor="w", justify="left", wraplength=420,
+        ).pack(fill="x", anchor="w", padx=5, pady=(0, 12))
+
+        self._header(p, "🌈 Default Colour")
+        self._toggle_row(p, "Use a Custom Colour instead of GG Lighting", self.vars["rgb_enabled"])
+        f = self._row_frame(p)
+        self._default_swatch = self._make_swatch(f, self._pick_default_color)
+        self._default_swatch.pack(side="right", padx=(8, 15))
+        tk.Label(
+            f, text=self._t("Colour"), font=FONT_BODY, fg=Colors.TEXT_MAIN, bg=Colors.CARD_BG, anchor="w"
+        ).pack(side="left", padx=(15, 4), fill="x", expand=True)
+        self._paint_swatch(self._default_swatch, self.PROFILE_MODE_CUSTOM, self._rgb_color)
+
+        tk.Frame(p, bg=Colors.CONTENT, height=12).pack()
+        self._header(p, "🎨 Per-Profile Colours")
+        self._toggle_row(p, "Enable Per-Profile Colours", self.vars["profile_lighting_enabled"])
+        tk.Label(
+            p,
+            text=self._t(
+                "Each SteelSeries GG profile can have its own colour, applied when GG switches to it. "
+                "Default uses the colour above (or GG's own lighting when it is off); "
+                "Lights Off turns the backlight off for that profile."
+            ),
+            font=FONT_SMALL, fg=Colors.TEXT_DIM, bg=Colors.CONTENT,
+            anchor="w", justify="left", wraplength=420,
+        ).pack(fill="x", anchor="w", padx=5, pady=(0, 6))
+
+        self._profile_status_row(p)
+
+        self._profile_list = tk.Frame(p, bg=Colors.CONTENT)
+        self._profile_list.pack(fill="x")
+
+        add_row = tk.Frame(p, bg=Colors.CONTENT)
+        add_row.pack(fill="x", pady=(8, 0))
+        self._new_profile_var = tk.StringVar(value="")
+        entry = tk.Entry(
+            add_row, textvariable=self._new_profile_var, bg=Colors.INPUT_BG, fg=Colors.INPUT_FG,
+            insertbackground=Colors.INPUT_FG, relief="flat", width=28,
+        )
+        entry.pack(side="left", padx=(5, 6), ipady=3)
+        entry.bind("<Return>", lambda _e: self._add_profile_manual())
+        tk.Button(
+            add_row, text=self._t("➕ Add Profile by Name"), bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN,
+            font=FONT_BODY, relief="flat", cursor="hand2", padx=10, pady=3,
+            command=self._add_profile_manual,
+        ).pack(side="left")
+        self._render_profile_rows()
+
+    def _profile_status_row(self, p):
+        """'Found N profiles' status + Refresh button (shared by Display and Lighting)."""
+        if self._profile_status_var is None:
+            self._profile_status_var = tk.StringVar(value="")
+        status_row = tk.Frame(p, bg=Colors.CONTENT)
+        status_row.pack(fill="x", pady=(2, 4))
+        tk.Button(
+            status_row, text=self._t("🔄 Refresh from GG"), bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN,
+            font=FONT_BODY, relief="flat", cursor="hand2", padx=10, pady=3,
+            command=self._refresh_gg_profiles,
+        ).pack(side="right", padx=(6, 5))
+        tk.Label(
+            status_row, textvariable=self._profile_status_var, font=FONT_SMALL,
+            fg=Colors.TEXT_DIM, bg=Colors.CONTENT, anchor="w", justify="left", wraplength=300,
+        ).pack(side="left", padx=5, fill="x", expand=True)
+
+    def _profile_names(self, extra):
+        names = list(self._gg_profile_names)
+        names += [name for name in extra if name not in names]
+        return names
+
+    def _profile_label(self, name):
+        if name == self._active_profile:
+            return name + "   • " + self._t("active")
+        if self._gg_profile_names and name not in self._gg_profile_names:
+            return name + "   (" + self._t("not in GG") + ")"
+        return name
+
+    def _render_view_rows(self):
+        container = getattr(self, "_view_list", None)
+        if container is None:
+            return
+        for child in container.winfo_children():
+            child.destroy()
+        self._view_rows = {}
+        names = self._profile_names(self._profile_view_state)
+        if not names:
+            self._note(container, "No profiles yet — start SteelSeries GG and press Refresh.")
+            return
+        labels = [self._t(self.VIEW_LABELS[key]) for key in (self.VIEW_DEFAULT,) + self.VIEW_KEYS]
+        for name in names:
+            f = self._row_frame(container)
+            current = self._profile_view_state.get(name, self.VIEW_DEFAULT)
+            var = tk.StringVar(value=self._t(self.VIEW_LABELS[current]))
+            combo = ttk.Combobox(f, textvariable=var, values=labels, state="readonly", width=15)
+            combo.pack(side="right", padx=(8, 15))
+            combo.bind("<<ComboboxSelected>>", lambda _e, n=name: self._on_view_change(n))
+            tk.Label(
+                f, text=self._profile_label(name), font=FONT_BODY, fg=Colors.TEXT_MAIN,
+                bg=Colors.CARD_BG, anchor="w", justify="left",
+            ).pack(side="left", padx=(15, 4), fill="x", expand=True)
+            self._view_rows[name] = var
+
+    def _on_view_change(self, name):
+        var = self._view_rows.get(name)
+        if var is None:
+            return
+        chosen = var.get()
+        key = next((k for k, label in self.VIEW_LABELS.items() if self._t(label) == chosen), self.VIEW_DEFAULT)
+        if key == self.VIEW_DEFAULT:
+            self._profile_view_state.pop(name, None)
+        else:
+            self._profile_view_state[name] = key
+
+    @staticmethod
+    def _hex(color):
+        return "#%02x%02x%02x" % tuple(color)
+
+    def _make_swatch(self, parent, command):
+        return tk.Button(parent, width=9, relief="flat", borderwidth=0, font=FONT_SMALL, command=command)
+
+    def _paint_swatch(self, swatch, mode, color):
+        """Colour button: the colour itself for Custom, a dimmed label otherwise."""
+        if mode == self.PROFILE_MODE_CUSTOM:
+            red, green, blue = color
+            hex_color = self._hex(color)
+            fg = "#000000" if (0.299 * red + 0.587 * green + 0.114 * blue) > 140 else "#ffffff"
+            swatch.config(state="normal", text=hex_color.upper(), bg=hex_color, fg=fg,
+                          activebackground=hex_color, activeforeground=fg, cursor="hand2")
+        elif mode == self.PROFILE_MODE_OFF:
+            swatch.config(state="disabled", text=self._t("OFF"), bg="#000000",
+                          disabledforeground=Colors.TEXT_DIM, cursor="arrow")
+        else:
+            swatch.config(state="disabled", text=self._t("Default"), bg=Colors.INPUT_BG,
+                          disabledforeground=Colors.TEXT_DIM, cursor="arrow")
+
+    def _ask_color(self, color, title):
+        try:
+            rgb, _hex_value = colorchooser.askcolor(color=self._hex(color), parent=self.root, title=title)
+        except Exception as e:
+            logger.debug("Colour picker failed: %s", e)
+            return None
+        return normalize_rgb(rgb) if rgb else None
+
+    def _pick_default_color(self):
+        color = self._ask_color(self._rgb_color, self._t("Default Lighting Colour"))
+        if color is not None:
+            self._rgb_color = color
+            self._paint_swatch(self._default_swatch, self.PROFILE_MODE_CUSTOM, color)
+
+    def _render_profile_rows(self):
+        container = self._profile_list
+        if container is None:
+            return
+        for child in container.winfo_children():
+            child.destroy()
+        self._profile_rows = {}
+        names = list(self._gg_profile_names)
+        names += [name for name in self._profile_state if name not in names]
+        if not names:
+            tk.Label(
+                container,
+                text=self._t("No profiles yet — start SteelSeries GG and press Refresh, or add a profile by name."),
+                font=FONT_SMALL, fg=Colors.TEXT_DIM, bg=Colors.CONTENT,
+                anchor="w", justify="left", wraplength=420,
+            ).pack(fill="x", anchor="w", padx=5, pady=6)
+            return
+        for name in names:
+            state = self._profile_state.get(name) or {
+                "mode": self.PROFILE_MODE_DEFAULT, "color": list(self._rgb_color)
+            }
+            f = self._row_frame(container)
+            swatch = self._make_swatch(f, lambda n=name: self._pick_profile_color(n))
+            swatch.pack(side="right", padx=(6, 15))
+            mode_var = tk.StringVar(value=self._t(state["mode"]))
+            combo = ttk.Combobox(f, textvariable=mode_var, values=[self._t(m) for m in self.PROFILE_MODES],
+                                 state="readonly", width=13)
+            combo.pack(side="right", padx=(8, 0))
+            combo.bind("<<ComboboxSelected>>", lambda _e, n=name: self._on_profile_mode_change(n))
+            tk.Label(
+                f, text=self._profile_label(name), font=FONT_BODY, fg=Colors.TEXT_MAIN, bg=Colors.CARD_BG,
+                anchor="w", justify="left",
+            ).pack(side="left", padx=(15, 4), fill="x", expand=True)
+            self._profile_rows[name] = {"mode": mode_var, "swatch": swatch}
+            self._paint_swatch(swatch, state["mode"], state["color"])
+
+    def _on_profile_mode_change(self, name):
+        row = self._profile_rows.get(name)
+        if not row:
+            return
+        chosen = row["mode"].get()
+        mode = next((m for m in self.PROFILE_MODES if self._t(m) == chosen), self.PROFILE_MODE_DEFAULT)
+        state = self._profile_state.setdefault(
+            name, {"mode": self.PROFILE_MODE_DEFAULT, "color": list(self._rgb_color)}
+        )
+        previous = state["mode"]
+        state["mode"] = mode
+        if mode == self.PROFILE_MODE_CUSTOM and previous != self.PROFILE_MODE_CUSTOM:
+            if state["color"] == [0, 0, 0]:  # coming from Lights Off: start from a visible colour
+                state["color"] = list(self._rgb_color)
+            self._paint_swatch(row["swatch"], mode, state["color"])
+            self._pick_profile_color(name)  # choosing Custom means picking a colour
+            return
+        self._paint_swatch(row["swatch"], mode, state["color"])
+
+    def _pick_profile_color(self, name):
+        state = self._profile_state.get(name)
+        row = self._profile_rows.get(name)
+        if not state or not row or state["mode"] != self.PROFILE_MODE_CUSTOM:
+            return
+        color = self._ask_color(state["color"], self._t("Colour for '{name}'", name=name))
+        if color is not None:
+            state["color"] = color
+            self._paint_swatch(row["swatch"], self.PROFILE_MODE_CUSTOM, color)
+
+    def _add_profile_manual(self):
+        name = (self._new_profile_var.get() if self._new_profile_var is not None else "").strip()
+        if not name:
+            return
+        if name not in self._profile_state:
+            self._profile_state[name] = {"mode": self.PROFILE_MODE_CUSTOM, "color": list(self._rgb_color)}
+        self._new_profile_var.set("")
+        self._render_profile_rows()
+
+    def _refresh_gg_profiles(self):
+        """Load the profile list from GG on a worker thread (Tk stays on its own thread)."""
+        self._profiles_requested = True
+        if self._profile_fetch_running:
+            return
+        self._profile_fetch_running = True
+        api = getattr(self.manager, "steelseries_api", None)
+        gg_url = getattr(api, "gg_encrypted_address", "") if api else ""
+        eng_url = getattr(api, "encrypted_address", "") if api else ""
+        if self._profile_status_var is not None:
+            self._profile_status_var.set(self._t("Loading profiles from SteelSeries GG…"))
+        results = self._profile_queue
+
+        def worker():
+            try:
+                names, active = fetch_profile_names(gg_url, eng_url)
+                results.put(("ok", names, active))
+            except Exception as e:
+                results.put(("error", str(e), None))
+
+        threading.Thread(target=worker, daemon=True, name="GG-Profile-List").start()
+        self._poll_profile_queue()
+
+    def _poll_profile_queue(self):
+        if self.root is None:
+            return
+        try:
+            status, payload, active = self._profile_queue.get_nowait()
+        except queue.Empty:
+            self.root.after(150, self._poll_profile_queue)
+            return
+        self._profile_fetch_running = False
+        self._active_profile = getattr(self.manager, "_active_profile_name", None) or active
+        if status == "ok":
+            self._gg_profile_names = list(payload)
+            message = self._t("Found {count} profiles in SteelSeries GG.", count=len(payload))
+        else:
+            logger.debug("GG profile list unavailable: %s", payload)
+            message = self._t("SteelSeries GG is not reachable — showing saved profiles only.")
+        if self._profile_status_var is not None:
+            self._profile_status_var.set(message)
+        self._render_profile_rows()
+        self._render_view_rows()
+
+    def _collect_lighting_prefs(self):
+        """Write the Lighting page into the preferences (called by _save_all)."""
+        self.prefs.preferences["rgb_color"] = list(self._rgb_color)
+        colors = {}
+        for name, state in self._profile_state.items():
+            if state["mode"] == self.PROFILE_MODE_CUSTOM:
+                colors[name] = list(state["color"])
+            elif state["mode"] == self.PROFILE_MODE_OFF:
+                colors[name] = [0, 0, 0]
+        self.prefs.preferences["profile_colors"] = colors
+        self.prefs.preferences["profile_oled_views"] = dict(self._profile_view_state)
 
     def _create_backups_page(self, parent):
         self._header(parent, "💾 SteelSeries Backups")
         tools = tk.Frame(parent, bg=Colors.CONTENT)
         tools.pack(fill="x", pady=10)
-        tk.Button(tools, text="🔄 Refresh", command=self._refresh_backups_list, bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, relief="flat").pack(side="left", padx=5)
-        tk.Button(tools, text="🛡️ Backup Now", command=self._do_manual_backup, bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, relief="flat").pack(side="left")
+        tk.Button(tools, text=self._t("🔄 Refresh"), command=self._refresh_backups_list, bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, relief="flat").pack(side="left", padx=5)
+        tk.Button(tools, text=self._t("🛡️ Backup Now"), command=self._do_manual_backup, bg=Colors.CARD_BG, fg=Colors.TEXT_MAIN, relief="flat").pack(side="left")
         self.backups_scrollable_frame = tk.Frame(parent, bg=Colors.INPUT_BG)
         self.backups_scrollable_frame.pack(fill="both", expand=True)
         self.root.after(100, self._refresh_backups_list)
@@ -771,7 +1246,7 @@ class SettingsGUI:
 
     def _delete_backup_action(self, path):
         from src import ProfileBackup
-        if messagebox.askyesno("Delete", "Delete backup?", parent=self.root):
+        if messagebox.askyesno(self._t("Delete"), self._t("Delete backup?"), parent=self.root):
             if ProfileBackup.delete_backup(path): self._refresh_backups_list()
 
     def _on_clock_mute_icons_toggle(self):
@@ -791,9 +1266,9 @@ class SettingsGUI:
             else:
                 muted = False
                 deafened = False
-        mic_label = "Muted (mic_off)" if (muted or deafened) else "Active (mic_on)"
-        deaf_label = "Deafened (speaker_mute)" if deafened else "Normal (speaker_on)"
-        return f"Current OLED Preview: Mic = {mic_label}  •  Speaker = {deaf_label}"
+        mic_label = self._t("Muted (mic_off)") if (muted or deafened) else self._t("Active (mic_on)")
+        deaf_label = self._t("Deafened (speaker_mute)") if deafened else self._t("Normal (speaker_on)")
+        return self._t("Current OLED Preview: Mic = {mic}  •  Speaker = {speaker}", mic=mic_label, speaker=deaf_label)
 
     def _test_mock_discord_mute(self):
         if self.manager and hasattr(self.manager, "trigger_mock_discord_state"):
@@ -830,6 +1305,15 @@ class SettingsGUI:
                     logger.error(f"AFK test failed: {e}")
             threading.Thread(target=_worker, daemon=True).start()
 
+    def _test_low_battery(self):
+        if self.manager and hasattr(self.manager, "trigger_low_battery_test"):
+            def _worker():
+                try:
+                    self.manager.trigger_low_battery_test()
+                except Exception as e:
+                    logger.error(f"Low battery warning test failed: {e}")
+            threading.Thread(target=_worker, daemon=True).start()
+
     def _test_lock_keys_overlay(self):
         if self.manager and hasattr(self.manager, "trigger_lock_keys_overlay_test"):
             def _worker():
@@ -862,7 +1346,11 @@ class SettingsGUI:
             self.root.clipboard_clear()
             self.root.clipboard_append(uri)
             self.root.update()
-            messagebox.showinfo("Copied", f"Redirect URI copied to clipboard:\n\n{uri}\n\nPaste this into OAuth2 -> Redirects in the Discord Developer Portal.", parent=self.root)
+            messagebox.showinfo(
+                self._t("Copied"),
+                self._t("Redirect URI copied to clipboard:\n\n{uri}\n\nPaste this into OAuth2 -> Redirects in the Discord Developer Portal.", uri=uri),
+                parent=self.root,
+            )
         except Exception as e:
             logger.error(f"Clipboard copy failed: {e}")
 
@@ -881,16 +1369,19 @@ class SettingsGUI:
 
         if not cid or not cid.isdigit() or not (15 <= len(cid) <= 22):
             open_portal = messagebox.askyesno(
-                "Discord App ID Required",
-                "Discord App ID is empty or invalid (Discord requires a numeric 17-20 digit Application ID / Snowflake).\n\n"
-                "How to set up Discord RPC (takes ~1 minute):\n"
-                "1. Open Discord Developer Portal (https://discord.com/developers/applications) and click 'New Application'.\n"
-                "2. Go to the 'OAuth2' tab:\n"
-                "   • Copy 'Client ID' -> paste into 'Discord App ID'\n"
-                "   • Click 'Reset Secret' -> copy & paste into 'Discord Client Secret'\n"
-                f"   • Under 'Redirects', add: {redirect_uri} and click 'Save Changes'.\n"
-                "3. Click '🔗 Connect Discord' again.\n\n"
-                "Would you like to open the Discord Developer Portal now (and copy the Redirect URI to clipboard)?",
+                self._t("Discord App ID Required"),
+                self._t(
+                    "Discord App ID is empty or invalid (Discord requires a numeric 17-20 digit Application ID / Snowflake).\n\n"
+                    "How to set up Discord RPC (takes ~1 minute):\n"
+                    "1. Open Discord Developer Portal (https://discord.com/developers/applications) and click 'New Application'.\n"
+                    "2. Go to the 'OAuth2' tab:\n"
+                    "   • Copy 'Client ID' -> paste into 'Discord App ID'\n"
+                    "   • Click 'Reset Secret' -> copy & paste into 'Discord Client Secret'\n"
+                    "   • Under 'Redirects', add: {redirect_uri} and click 'Save Changes'.\n"
+                    "3. Click '🔗 Connect Discord' again.\n\n"
+                    "Would you like to open the Discord Developer Portal now (and copy the Redirect URI to clipboard)?",
+                    redirect_uri=redirect_uri,
+                ),
                 parent=self.root,
             )
             if open_portal:
@@ -905,9 +1396,12 @@ class SettingsGUI:
 
         if not secret:
             messagebox.showwarning(
-                "Discord Client Secret Required",
-                "Please enter your 'Discord Client Secret' (from the OAuth2 tab in Discord Developer Portal) before connecting.\n\n"
-                f"Also make sure '{redirect_uri}' is added under OAuth2 -> Redirects in your Discord Application.",
+                self._t("Discord Client Secret Required"),
+                self._t(
+                    "Please enter your 'Discord Client Secret' (from the OAuth2 tab in Discord Developer Portal) before connecting.\n\n"
+                    "Also make sure '{redirect_uri}' is added under OAuth2 -> Redirects in your Discord Application.",
+                    redirect_uri=redirect_uri,
+                ),
                 parent=self.root,
             )
             return
@@ -954,6 +1448,8 @@ class SettingsGUI:
         except Exception:
             pass
         if name == "Logs": self._refresh_logs()
+        if name in ("Lighting", "Display") and not self._profiles_requested:
+            self._refresh_gg_profiles()
 
     def _refresh_logs(self):
         self.log_text.config(state="normal")
@@ -985,7 +1481,14 @@ class SettingsGUI:
             self.vars["display_timer"].set(False)
 
     def _header(self, p, t):
-        tk.Label(p, text=t, font=FONT_HEADER, fg=Colors.TEXT_MAIN, bg=Colors.CONTENT).pack(anchor="w", pady=(0, 14))
+        tk.Label(p, text=self._t(t), font=FONT_HEADER, fg=Colors.TEXT_MAIN, bg=Colors.CONTENT).pack(anchor="w", pady=(0, 14))
+
+    def _note(self, p, text, fg=None, **kwargs):
+        """Small dimmed explanation under a setting (translated)."""
+        tk.Label(
+            p, text=self._t(text, **kwargs), font=FONT_SMALL, fg=fg or Colors.TEXT_DIM, bg=Colors.CONTENT,
+            anchor="w", justify="left", wraplength=420,
+        ).pack(fill="x", anchor="w", padx=5, pady=(0, 6))
 
     def _row_frame(self, p):
         f = tk.Frame(p, bg=Colors.CARD_BG, height=44)
@@ -997,8 +1500,8 @@ class SettingsGUI:
         f = self._row_frame(p)
         ToggleSwitch(f, v, command=command).pack(side="right", padx=(8, 15))
         tk.Label(
-            f, text=l, font=FONT_BODY, fg=Colors.TEXT_MAIN, bg=Colors.CARD_BG,
-            anchor="w", justify="left"
+            f, text=self._t(l), font=FONT_BODY, fg=Colors.TEXT_MAIN, bg=Colors.CARD_BG,
+            anchor="w", justify="left", wraplength=330
         ).pack(side="left", padx=(15, 4), fill="x", expand=True)
 
     def _dropdown_row(self, p, l, v, opts, width=15):
@@ -1006,8 +1509,8 @@ class SettingsGUI:
         cb = ttk.Combobox(f, textvariable=v, values=opts, state="readonly", width=width)
         cb.pack(side="right", padx=(8, 15))
         tk.Label(
-            f, text=l, font=FONT_BODY, fg=Colors.TEXT_MAIN, bg=Colors.CARD_BG,
-            anchor="w", justify="left"
+            f, text=self._t(l), font=FONT_BODY, fg=Colors.TEXT_MAIN, bg=Colors.CARD_BG,
+            anchor="w", justify="left", wraplength=250
         ).pack(side="left", padx=(15, 4), fill="x", expand=True)
 
     def _entry_row(self, p, l, v, width=10, show=None):
@@ -1017,8 +1520,8 @@ class SettingsGUI:
             relief="flat", width=width, show=show
         ).pack(side="right", padx=(8, 15))
         tk.Label(
-            f, text=l, font=FONT_BODY, fg=Colors.TEXT_MAIN, bg=Colors.CARD_BG,
-            anchor="w", justify="left"
+            f, text=self._t(l), font=FONT_BODY, fg=Colors.TEXT_MAIN, bg=Colors.CARD_BG,
+            anchor="w", justify="left", wraplength=320
         ).pack(side="left", padx=(15, 4), fill="x", expand=True)
 
     def _hotkey_row(self, p, l, v):
@@ -1031,11 +1534,11 @@ class SettingsGUI:
         small_btn("✕", lambda: self._assign_hotkey(v, "")).pack(side="right", padx=(0, 15))
         small_btn("M5", lambda: self._assign_hotkey(v, "Key.mouse_5")).pack(side="right", padx=2)
         small_btn("M4", lambda: self._assign_hotkey(v, "Key.mouse_4")).pack(side="right", padx=2)
-        small_btn("Set", lambda: self._begin_hotkey_capture(v)).pack(side="right", padx=6)
+        small_btn(self._t("Set"), lambda: self._begin_hotkey_capture(v)).pack(side="right", padx=6)
         tk.Label(f, textvariable=v, font=FONT_SMALL, fg=Colors.TEXT_DIM, bg=Colors.CARD_BG).pack(side="right", padx=8)
         tk.Label(
-            f, text=l, font=FONT_BODY, fg=Colors.TEXT_MAIN, bg=Colors.CARD_BG,
-            anchor="w", justify="left"
+            f, text=self._t(l), font=FONT_BODY, fg=Colors.TEXT_MAIN, bg=Colors.CARD_BG,
+            anchor="w", justify="left", wraplength=190
         ).pack(side="left", padx=(15, 4), fill="x", expand=True)
 
     def _assign_hotkey(self, var, value):
@@ -1056,7 +1559,7 @@ class SettingsGUI:
             return
         self._capture_target = var
         self._capture_prev = var.get()
-        var.set("Press a key… (Esc cancels)")
+        var.set(self._t("Press a key… (Esc cancels)"))
         self._capture_bind_id = self.root.bind("<KeyPress>", self._on_capture_key)
 
     def _cancel_hotkey_capture(self):
@@ -1098,7 +1601,7 @@ class SettingsGUI:
     def _check_updates(self):
         def worker():
             available, latest = is_update_available()
-            label = f"Update to v{latest}" if available else "Up to Date"
+            label = self._t("Update to v{version}", version=latest) if available else self._t("Up to Date")
             root = self.root
             btn_var = self.update_btn_text
             if root is not None and btn_var is not None:
@@ -1126,8 +1629,8 @@ class SettingsGUI:
                 val = v.get()
 
                 # Map dropdown display labels back to raw values ("1s (Fast)" -> "1")
-                if k in self.DROPDOWN_MAPS:
-                    val = self.DROPDOWN_MAPS[k].get(val, val)
+                if k in self.dropdown_maps:
+                    val = self.dropdown_maps[k].get(val, val)
 
                 # Integer fields
                 if k in ["scrollbar_padding", "text_padding_left", "local_port", "discord_local_port", "spotify_fetch_delay", "hw_polling_interval", "weather_display_time"]:
@@ -1142,6 +1645,10 @@ class SettingsGUI:
                         val = int(fval) if fval.is_integer() else round(fval, 2)
                     except Exception:
                         val = UserPreferences.DEFAULT.get(k, 5)
+
+                if k in ("night_mode_start", "night_mode_end"):
+                    val = _normalize_hhmm(val, UserPreferences.DEFAULT.get(k))
+                    v.set(val)
 
                 if k in ["profile_switch_display_time", "lock_keys_overlay_duration"]:
                     try:
@@ -1164,8 +1671,9 @@ class SettingsGUI:
             ):
                 self.prefs.preferences["display_timer"] = False
                 self.vars["display_timer"].set(False)
-            # rgb_enabled/rgb_color are real preferences (used by the lighting
-            # layer). Never reset them here — that silently disabled user RGB.
+            # rgb_color / profile_colors come from the Lighting page (rgb_enabled and
+            # profile_lighting_enabled are saved with the other toggles above).
+            self._collect_lighting_prefs()
             self.prefs.save_preferences()
 
             want_startup = bool(self.vars["run_on_start"].get())
@@ -1178,11 +1686,14 @@ class SettingsGUI:
                     except Exception as e: logger.error(f"on_save failed: {e}")
                 threading.Thread(target=safe_on_save, daemon=True).start()
 
-            messagebox.showinfo("Success", "Settings saved!", parent=self.root)
+            new_lang = resolve_language(self.prefs.preferences.get("ui_language"))
+            messagebox.showinfo(self._t("Success"), self._t("Settings saved!"), parent=self.root)
+            if new_lang != self.lang:
+                self._rebuild_ui(new_lang)
                 
         except Exception as e:
             logger.error(f"Save failed: {e}")
-            messagebox.showerror("Error", f"Failed to save: {e}", parent=self.root)
+            messagebox.showerror(self._t("Error"), self._t("Failed to save: {error}", error=e), parent=self.root)
 
     def _on_debug_toggle(self):
         from src.debug_utils import toggle_debug_logging

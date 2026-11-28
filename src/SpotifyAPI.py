@@ -52,10 +52,27 @@ class SpotifyAPI:
             return 0
         return port if 0 < port < 65536 else 0
 
+    _config_warned = False  # warn once per run, not on every reload
+
     def _check_configuration(self):
-        if not all([self.client_id, self.client_secret, self.redirect_uri, self.port]):
-            logger.error(f"Configuration not completed for Spotify API, check configuration file : {self.config.config_path}")
+        missing = [
+            name for name, value in (
+                ("Client ID", self.client_id),
+                ("Client Secret", self.client_secret),
+                ("Redirect URI", self.redirect_uri),
+                ("Connection Port", self.port),
+            ) if not value
+        ]
+        if missing:
+            if not SpotifyAPI._config_warned:
+                SpotifyAPI._config_warned = True
+                logger.warning(
+                    "Spotify Integration is enabled but not set up (missing: %s). Fill them in under "
+                    "Settings -> Multimedia or turn Spotify Integration off; Spotify stays inactive until then.",
+                    ", ".join(missing),
+                )
             return False
+        SpotifyAPI._config_warned = False
         return True
 
     def reload_config(self):

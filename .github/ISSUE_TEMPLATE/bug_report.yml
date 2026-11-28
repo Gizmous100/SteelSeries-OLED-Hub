@@ -1,0 +1,48 @@
+name: Bug report
+description: Something does not work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! The quickest way to help: right-click the tray icon → **🐞 Report a Bug...**.
+        It saves a ZIP with the logs and your settings (passwords, tokens, user name, PC name and weather city removed). Please attach it below.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      description: Shown in the tray tooltip and at the top of the Settings window (e.g. v1.56).
+    validations:
+      required: true
+  - type: input
+    id: keyboard
+    attributes:
+      label: Keyboard
+      placeholder: e.g. Apex 7, Apex Pro TKL
+  - type: input
+    id: mouse
+    attributes:
+      label: Mouse
+      placeholder: e.g. Rival 5
+  - type: input
+    id: headset
+    attributes:
+      label: Headset
+      placeholder: e.g. Arctis Nova 7 Gen 2 (wireless dongle)
+  - type: input
+    id: gg-version
+    attributes:
+      label: SteelSeries GG version
+      description: SteelSeries GG → Settings → About.
+  - type: textarea
+    id: report
+    attributes:
+      label: Bug report ZIP / logs
+      description: Drag the ZIP from "Report a Bug..." here, or paste the relevant part of debug.log.

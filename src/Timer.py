@@ -1,4 +1,4 @@
-from PIL import ImageFont, ImageDraw, Image
+from PIL import ImageFont, ImageDraw, Image, ImageFilter
 from time import localtime, strftime
 import math
 
@@ -73,6 +73,7 @@ class Timer:
         self.show_clock_mute_icons = False
         self.show_lock_keys_clock = False
         self.battery_getter = None
+        self.battery_charging_getter = None   # -> bool, draws a charging bolt in the icon
         self.weather_getter = None
         self.mute_status_getter = None
         self.lock_keys_getter = None
@@ -127,6 +128,14 @@ class Timer:
         except Exception:
             return None
         return val if isinstance(val, int) and 0 <= val <= 100 else None
+
+    def _battery_charging(self, battery):
+        if battery is None or not callable(self.battery_charging_getter):
+            return False
+        try:
+            return bool(self.battery_charging_getter())
+        except Exception:
+            return False
 
     def _weather(self):
         if not callable(self.weather_getter):
@@ -221,7 +230,10 @@ class Timer:
             if self.icon_speaker_mute:
                 image.paste(self.icon_speaker_mute, (10, 2))
 
-    def _draw_battery(self, draw, pct):
+    # Charging bolt inside the battery body (x 116..122, y 4..19).
+    _BOLT = ((120, 4), (116, 12), (119, 12), (117, 19), (122, 10), (119, 10), (121, 4))
+
+    def _draw_battery(self, draw, pct, charging=False):
         """Vertical headset battery, top-right, level printed under it."""
         w = self.config.width
         on, off = self.config.primary, self.config.secondary
@@ -245,6 +257,18 @@ class Timer:
             seg_bot = (bot - 2) - i * (SEG_H + GAP)
             seg_top = seg_bot - SEG_H + 1
             draw.rectangle((x0 + 2, seg_top, x1 - 2, seg_bot), fill=on)
+
+        if charging:
+            # Solid bolt with a 1 px dark outline, so it stays readable over lit segments.
+            mask = Image.new("L", (w, self.config.height), 0)
+            ImageDraw.Draw(mask).polygon(self._BOLT, fill=255)
+            outline = mask.filter(ImageFilter.MaxFilter(3))
+            for y in range(top + 1, bot):
+                for x in range(x0 + 1, x1):
+                    if mask.getpixel((x, y)):
+                        draw.point((x, y), fill=on)
+                    elif outline.getpixel((x, y)):
+                        draw.point((x, y), fill=off)
 
         # Level centred under the icon
         if self.show_battery_percent:
@@ -310,6 +334,7 @@ class Timer:
 
     def get_image(self):
         battery = self._battery()
+        charging = self._battery_charging(battery)
         mute_tuple = self._mute_status()
         weather_tuple = self._weather()
         lock_tuple = self._lock_keys()
@@ -319,9 +344,9 @@ class Timer:
         if self.style == self.Style.ANALOG:
             key = (self.style, now.tm_hour, now.tm_min,
                    now.tm_sec if self.display_seconds else -1,
-                   self.language, battery, self.show_battery_percent, weather_tuple, mute_tuple, lock_tuple)
+                   self.language, battery, charging, self.show_battery_percent, weather_tuple, mute_tuple, lock_tuple)
         else:
-            key = (self.style, t_text, d_text, battery, self.show_battery_percent, weather_tuple, mute_tuple, lock_tuple)
+            key = (self.style, t_text, d_text, battery, charging, self.show_battery_percent, weather_tuple, mute_tuple, lock_tuple)
 
         if key == self._cache_key and self._cached_image is not None:
             return self._cached_image
@@ -448,7 +473,7 @@ class Timer:
             self._draw_mute_icons_top(image, mute_tuple)
 
         if battery is not None:
-            self._draw_battery(draw, battery)
+            self._draw_battery(draw, battery, charging)
 
         self._cache_key = key
         self._cached_image = image
@@ -464,6 +489,7 @@ class Timer:
         or the centred weather — or None leaves it empty.
         """
         battery = self._battery()
+        charging = self._battery_charging(battery)
         mute_tuple = self._mute_status()
         weather_tuple = self._weather() if weather_widget else None
         lock_tuple = self._lock_keys()
@@ -494,7 +520,7 @@ class Timer:
         elif mute_tuple is not None:
             self._draw_mute_icons_top(image, mute_tuple)
         if battery is not None:
-            self._draw_battery(draw, battery)
+            self._draw_battery(draw, battery, charging)
         return image
 
     def draw_value_face(self, draw, x_left, x_right, value, caption):

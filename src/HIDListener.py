@@ -63,6 +63,88 @@ OPEN_EXISTING = 3
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 DEVICE_MARKERS = ("VID_03F0", "VID_0951", "HYPERX", "CLOUD", "VID_1038")
 
+# SteelSeries headsets answering the 0x00 0xB0 status query, grouped by report layout
+# (product ids and layouts from HeadsetControl's lib/devices/steelseries_*.hpp).
+NOVA7_PIDS = frozenset({
+    0x2202, 0x22A1,          # Arctis Nova 7 (before / after the Jan 2026 firmware)
+    0x227E,                  # Arctis Nova 7 Wireless Gen 2
+    0x2206, 0x2258, 0x229E, 0x22AD, 0x22A4, 0x22A5,  # Arctis Nova 7X / 7X v2
+    0x223A, 0x22A9,          # Arctis Nova 7 Diablo IV
+    0x227A,                  # Arctis Nova 7 WoW Edition
+})
+# Nova 7 variants that report the battery as 0-4 instead of 0-100
+NOVA7_DISCRETE_PIDS = frozenset({0x2202, 0x2206, 0x223A, 0x227A, 0x22A4})
+NOVA5_PIDS = frozenset({0x2232, 0x2253})                     # Arctis Nova 5 / 5X
+ARCTIS7PLUS_PIDS = frozenset({0x220E, 0x2212, 0x2216, 0x2236})  # Arctis 7+ (PC / PS5 / Xbox / Destiny)
+# Kept for callers of the old name
+DISCRETE_BATTERY_PIDS = NOVA7_DISCRETE_PIDS
+
+
+def battery_family(pid):
+    """Report layout for a headset product id; None when the layout is not known."""
+    if pid is None or pid in NOVA7_PIDS:
+        return "nova7"  # None: path without a PID, keep the original Nova 7 behaviour
+    if pid in NOVA5_PIDS:
+        return "nova5"
+    if pid in ARCTIS7PLUS_PIDS:
+        return "arctis7plus"
+    return None
+
+
+def pid_from_path(device_path):
+    """USB product id from a HID device path ("...PID_227E..."), or None."""
+    upper = (device_path or "").upper()
+    idx = upper.find("PID_")
+    if idx < 0:
+        return None
+    try:
+        return int(upper[idx + 4:idx + 8], 16)
+    except ValueError:
+        return None
+
+
+def parse_steelseries_battery(data, pid=None):
+    """Decode an Arctis 0xB0 status report as read from Windows.
+
+    Windows prepends the report-ID byte (0x00), so every HeadsetControl index is
+    shifted by one here. Layouts:
+      Nova 7:   [2] 0x02 = headset off, [3] level (0-100, or 0-4 on some PIDs),
+                [4] status 0x00 offline / 0x01, 0x02 charging / else on battery
+      Nova 5:   [2] 0x02 = headset off, [4] level (0-100), [5] 0x01 = charging
+      Arctis 7+: [2] 0x01 = headset off, [3] level (0-4), [4] 0x01 = charging
+    Returns None for other reports, ("offline", None, False), ("unsupported", None, False)
+    for a headset whose layout is not known, or ("battery", pct, charging).
+    """
+    if len(data) < 4 or data[0] != 0x00 or data[1] != 0xB0:
+        return None
+    family = battery_family(pid)
+    if family is None:
+        return ("unsupported", None, False)
+    if family == "nova5":
+        if len(data) < 6:
+            return None
+        if data[2] == 0x02:
+            return ("offline", None, False)
+        level, charging = data[4], data[5] == 0x01
+    elif family == "arctis7plus":
+        if len(data) < 5:
+            return None
+        if data[2] == 0x01:
+            return ("offline", None, False)
+        level, charging = (data[3] * 25 if data[3] <= 4 else data[3]), data[4] == 0x01
+    else:
+        status = data[4] if len(data) >= 5 else None
+        charging = status in (0x01, 0x02)
+        if not charging and (data[2] == 0x02 or status == 0x00):
+            return ("offline", None, False)
+        level = data[3]
+        if pid in NOVA7_DISCRETE_PIDS and level <= 4:
+            level *= 25
+    if not 0 <= level <= 100:
+        return None
+    return ("battery", level, charging)
+
+
 class HIDListener(threading.Thread):
     def __init__(self, volume_overlay=None):
         super().__init__(daemon=True, name="HIDListener")
@@ -72,6 +154,8 @@ class HIDListener(threading.Thread):
         self._running = False
         self._last_state = None
         self.battery_percent = None  # last battery % reported by the headset
+        self.battery_charging = False  # headset reports it is charging (SteelSeries only)
+        self._unsupported_pid_logged = None  # warn once per unknown headset model
         self._battery_ts = 0.0       # when that reply arrived
         self._last_hw_ts = 0.0      # time of last physical/accepted report
         self._last_write_ts = 0.0   # time of last host-originated write
@@ -327,17 +411,24 @@ class HIDListener(threading.Thread):
         """Battery %, or None when the headset hasn't answered recently, so
         the UI can hide the indicator entirely instead of showing a stale
         number for a headset that is switched off."""
-        if self.battery_percent is None or not self.device_path:
+        with self._device_path_lock:
+            dp = self.device_path
+        if self.battery_percent is None or not dp:
             return None
         if (time() - self._battery_ts) > self.BATTERY_STALE_AFTER:
             if self.battery_percent is not None:
-                is_ss = "VID_1038" in self.device_path.upper()
+                is_ss = "VID_1038" in dp.upper()
                 model = "SteelSeries" if is_ss else "Cloud III"
                 logger.info("%s battery: no reply for %.0fs — headset appears off, hiding indicator",
                             model, self.BATTERY_STALE_AFTER)
                 self.battery_percent = None
+                self.battery_charging = False
             return None
         return self.battery_percent
+
+    def current_battery_charging(self):
+        """True while a reported (non-stale) headset battery is charging."""
+        return self.current_battery() is not None and bool(self.battery_charging)
 
     def query_battery(self):
         """Ask the headset for its battery level.
@@ -711,21 +802,33 @@ class HIDListener(threading.Thread):
                         dp_now = self.device_path or ""
                     if "VID_1038" in dp_now.upper() and len(data) >= 4:
                         if data[0] == 0x00 and data[1] == 0xB0:
-                            charging = data[2]
-                            pct = data[3]
-                            
-                            if charging == 0x02:
+                            pid = pid_from_path(dp_now)
+                            parsed = parse_steelseries_battery(data, pid)
+                            if parsed and parsed[0] == "unsupported":
+                                # Unknown report layout: show nothing rather than a wrong level.
+                                if self._unsupported_pid_logged != pid:
+                                    self._unsupported_pid_logged = pid
+                                    logger.warning(
+                                        "Battery format of this SteelSeries headset (PID 0x%04X) is not "
+                                        "known yet, so the battery is hidden. Please report it: tray menu -> "
+                                        "Report a Bug, 'Device support' form (raw=%s)",
+                                        pid or 0, data[:8].hex(" "))
+                                self.battery_percent = None
+                                self.battery_charging = False
+                            elif parsed and parsed[0] == "offline":
                                 # Headset powered off or no signal from USB transceiver
                                 if self.battery_percent is not None:
                                     logger.info("SteelSeries headset disconnected/turned off.")
                                     self.battery_percent = None
+                                self.battery_charging = False
                                 self._battery_ts = time()
-                            elif 0 <= pct <= 100:
-                                if self.battery_percent != pct:
-                                    is_charging_str = " (charging)" if charging == 1 else ""
+                            elif parsed:
+                                _kind, pct, charging = parsed
+                                if self.battery_percent != pct or self.battery_charging != charging:
                                     logger.info("SteelSeries battery: %d%%%s (raw=%s)",
-                                                pct, is_charging_str, data[:8].hex(" "))
+                                                pct, " (charging)" if charging else "", data[:8].hex(" "))
                                 self.battery_percent = pct
+                                self.battery_charging = charging
                                 self._battery_ts = time()
                         continue
 

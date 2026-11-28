@@ -26,6 +26,13 @@ class UserPreferences:
         "afk_enabled": True,
         "afk_disable_in_games": True,
         "afk_timeout_minutes": 5,
+        "afk_on_lock": True,              # Win+L: AFK immediately, wake on unlock
+        "afk_lights_keyboard": True,      # AFK blackout turns the keyboard lighting off
+        "afk_lights_mouse": True,         # ... and the mouse & other RGB devices
+        "night_mode_enabled": False,      # lights off every night between start and end
+        "night_mode_start": "23:00",
+        "night_mode_end": "07:00",
+        "profile_oled_views": {},         # GG profile name -> OLED view (see DisplayManager)
         "spotify_fetch_delay": 2,
         "extended_font": True,
         "display_timer": True,
@@ -34,6 +41,7 @@ class UserPreferences:
         "debug_enabled": False,
         "use_polish_days": False,
         "oled_language": "EN",
+        "ui_language": "Auto",            # Settings window language (Auto = Windows language)
         "clock_style": "Standard",
         "hotkey_monitor": "Key.insert",
         "hotkey_mute": "Key.pause",
@@ -64,6 +72,7 @@ class UserPreferences:
         "discord_local_port": 8888,
         "show_headset_battery": False,
         "show_battery_percent": False,
+        "low_battery_warning": True,      # OLED notice at 15% / 5% headset battery
         "show_clock_mute_icons": False,
         "weather_enabled": False,
         "weather_city": "Warsaw",

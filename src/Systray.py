@@ -265,6 +265,40 @@ def get_update_label(item):
 
 # ============ Profile Backup Functions ============
 
+def do_bug_report(display_manager):
+    """Tray 'Report a Bug': save a ZIP with the logs and the (redacted) settings."""
+    import ctypes
+    import subprocess
+    import webbrowser
+    from src.bug_report import ISSUES_URL, create_bug_report
+
+    MB_OK, MB_YESNO, MB_ICONINFO, MB_ICONERROR, IDYES = 0x00, 0x04, 0x40, 0x10, 6
+    try:
+        path = create_bug_report(dict(display_manager.user_preferences.preferences), display_manager)
+    except Exception as e:
+        logger.error("Bug report failed: %s", e)
+        ctypes.windll.user32.MessageBoxW(0, f"Could not create the bug report:\n{e}",
+                                         "SteelSeries OLED & RGB Hub - Report a Bug", MB_OK | MB_ICONERROR)
+        return
+    logger.info("Bug report saved: %s", path)
+    try:
+        subprocess.Popen(["explorer", "/select,", path])
+    except Exception:
+        pass
+    answer = ctypes.windll.user32.MessageBoxW(
+        0,
+        "A bug report was saved:\n"
+        f"{path}\n\n"
+        "It contains the app logs and your settings. Passwords, tokens, your user name, "
+        "PC name and weather city were removed, but please look through it before attaching it.\n\n"
+        "Open the GitHub issue page now?",
+        "SteelSeries OLED & RGB Hub - Report a Bug",
+        MB_YESNO | MB_ICONINFO,
+    )
+    if answer == IDYES:
+        webbrowser.open(ISSUES_URL)
+
+
 def do_backup_profiles(icon):
     """Backup SteelSeries profiles."""
     result = ProfileBackup.backup_profiles()
@@ -568,6 +602,10 @@ def run_systray_async(display_manager):
                     lambda icon, item: Thread(target=do_vacuum_databases, args=(icon,), daemon=True).start()
                 ),
             )
+        ),
+        Item(
+            "🐞 Report a Bug...",
+            lambda icon, item: Thread(target=do_bug_report, args=(display_manager,), daemon=True).start()
         ),
         Menu.SEPARATOR,
         Item("Exit", exit_app),

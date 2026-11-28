@@ -331,6 +331,78 @@ def get_cursor_pos() -> tuple[int, int]:
         return (int(pt.x), int(pt.y))
     return (0, 0)
 
+class _WTSINFOEX_LEVEL1_W(ctypes.Structure):
+    _fields_ = [
+        ("SessionId", ctypes.c_ulong),
+        ("SessionState", ctypes.c_int),
+        ("SessionFlags", ctypes.c_long),
+        ("WinStationName", ctypes.c_wchar * 33),
+        ("UserName", ctypes.c_wchar * 21),
+        ("DomainName", ctypes.c_wchar * 18),
+        ("LogonTime", ctypes.c_longlong),
+        ("ConnectTime", ctypes.c_longlong),
+        ("DisconnectTime", ctypes.c_longlong),
+        ("LastInputTime", ctypes.c_longlong),
+        ("CurrentTime", ctypes.c_longlong),
+        ("IncomingBytes", ctypes.c_ulong),
+        ("OutgoingBytes", ctypes.c_ulong),
+        ("IncomingFrames", ctypes.c_ulong),
+        ("OutgoingFrames", ctypes.c_ulong),
+        ("IncomingCompressedBytes", ctypes.c_ulong),
+        ("OutgoingCompressedBytes", ctypes.c_ulong),
+    ]
+
+
+class _WTSINFOEXW(ctypes.Structure):
+    _fields_ = [("Level", ctypes.c_ulong), ("Data", _WTSINFOEX_LEVEL1_W)]
+
+
+_WTS_SESSION_INFO_EX = 25
+_WTS_CURRENT_SESSION = 0xFFFFFFFF
+_WTS_SESSIONSTATE_LOCK = 0
+_WTS_SESSIONSTATE_UNLOCK = 1
+
+
+def is_workstation_locked():
+    """True while this Windows session is locked (Win+L / lock screen).
+
+    Returns None when the state cannot be read. Uses WTSQuerySessionInformation
+    (WTSSessionInfoEx); SessionFlags is 0 when locked and 1 when unlocked on
+    Windows 10/11.
+    """
+    try:
+        wtsapi32 = ctypes.WinDLL("wtsapi32")
+    except OSError:
+        return None
+    buf = ctypes.c_void_p()
+    size = wintypes.DWORD()
+    try:
+        if not wtsapi32.WTSQuerySessionInformationW(
+            None, wintypes.DWORD(_WTS_CURRENT_SESSION), _WTS_SESSION_INFO_EX,
+            ctypes.byref(buf), ctypes.byref(size),
+        ) or not buf.value:
+            return None
+        if size.value < ctypes.sizeof(_WTSINFOEXW):
+            return None
+        info = ctypes.cast(buf, ctypes.POINTER(_WTSINFOEXW)).contents
+        if info.Level != 1:
+            return None
+        flags = info.Data.SessionFlags
+        if flags == _WTS_SESSIONSTATE_LOCK:
+            return True
+        if flags == _WTS_SESSIONSTATE_UNLOCK:
+            return False
+        return None
+    except Exception:
+        return None
+    finally:
+        if buf.value:
+            try:
+                wtsapi32.WTSFreeMemory(buf)
+            except Exception:
+                pass
+
+
 def get_keyboard_lock_states() -> tuple[bool, bool, bool]:
     """
     Return (caps_lock, num_lock, scroll_lock) states as booleans using Win32 GetKeyState.

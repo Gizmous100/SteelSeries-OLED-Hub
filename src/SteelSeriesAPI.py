@@ -441,6 +441,7 @@ class SteelSeriesAPI:
 
     _RETRY_DELAYS = (2.0, 5.0, 10.0)
     _RELEASE_REDEPLOY_DELAY = 2.0   # let GG finish a profile deploy before redeploying
+    _AFK_HEARTBEAT_INTERVAL = 20.0  # AFK_GAME deinitializes after 60 s without activity
 
     def _desired_target_locked(self):
         if not self._lighting_active:
@@ -530,14 +531,34 @@ class SteelSeriesAPI:
                 self._redeploy_due = None
         return True
 
+    def _keep_lighting_alive(self, next_heartbeat):
+        """AFK_GAME heartbeat while it drives the lighting; returns the next due time.
+
+        Lighting events are sent only on transitions, so without a heartbeat GG would
+        drop the AFK blackout / user colour after 60 s. Runs on the Lighting-Worker
+        only, so it can never interleave with a release's /stop_game.
+        """
+        if not (self._lighting_bound and self._owns_lighting()):
+            return None
+        now = monotonic()
+        if next_heartbeat is None:
+            # A LIGHTING event was just applied: it restarted GG's deinitialize timer.
+            return now + self._AFK_HEARTBEAT_INTERVAL
+        if now >= next_heartbeat:
+            self.send_data("/game_heartbeat", {"game": AFK_GAME}, ignore_errors=True)
+            return now + self._AFK_HEARTBEAT_INTERVAL
+        return next_heartbeat
+
     def _lighting_worker(self):
         failures = 0
         retry_delay = None
+        next_heartbeat = None
         while not self._lighting_stopped:
             timeout = retry_delay
-            if self._redeploy_due is not None:
-                remaining = max(0.0, self._redeploy_due - monotonic())
-                timeout = remaining if timeout is None else min(timeout, remaining)
+            for due in (self._redeploy_due, next_heartbeat):
+                if due is not None:
+                    remaining = max(0.0, due - monotonic())
+                    timeout = remaining if timeout is None else min(timeout, remaining)
             self._lighting_wakeup.wait(timeout)
             self._lighting_wakeup.clear()
             if self._lighting_stopped:
@@ -561,6 +582,7 @@ class SteelSeriesAPI:
                     failures += 1
                     retry_delay = self._RETRY_DELAYS[min(failures - 1, len(self._RETRY_DELAYS) - 1)]
                     logger.debug("Lighting transition failed, retrying in %.0fs", retry_delay)
+                next_heartbeat = self._keep_lighting_alive(next_heartbeat)
             except Exception as e:
                 failures += 1
                 retry_delay = self._RETRY_DELAYS[min(failures - 1, len(self._RETRY_DELAYS) - 1)]
@@ -672,12 +694,11 @@ class SteelSeriesAPI:
             except Exception:
                 pass
         try:
+            # OLED game only. The AFK_GAME heartbeat is lighting I/O and is sent by the
+            # Lighting-Worker (see _lighting_worker): sent from here it could land right
+            # after a wake's /stop_game and revive AFK_GAME with no LIGHTING event, which
+            # left the mouse in GameSense's default orange until the game timed out.
             self.send_data("/game_heartbeat", {"game": GAME})
-            # AFK_GAME has a 60 s deinitialize timer and lighting events are sent only on
-            # transitions, so keep it alive while it drives the lighting (AFK blackout or
-            # a user / profile colour); otherwise GG reverts the colour after ~60 s.
-            if getattr(self, "_lighting_bound", False) and self._owns_lighting():
-                self.send_data("/game_heartbeat", {"game": AFK_GAME}, ignore_errors=True)
         except Exception:
             pass
 

@@ -2,7 +2,7 @@
 
 **The ultimate music, hardware, weather, headset battery, and RGB ambiance dashboard for your SteelSeries Keyboard & Peripherals.**
 
-![Version](https://img.shields.io/badge/version-1.54-blue?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-1.55-blue?style=for-the-badge)
 ![Author](https://img.shields.io/badge/author-gizmous-orange?style=for-the-badge)
 ![Vibe Coded](https://img.shields.io/badge/100%25-vibe_coded-blueviolet?style=for-the-badge)
 ![Inspired By](https://img.shields.io/badge/inspired_by-OLED_Customizer_(0z--zy)-lightgrey?style=for-the-badge)
@@ -13,8 +13,9 @@
 
 > [!NOTE]
 > ### 💡 Inspiration, Project Heritage & 100% Vibe-Coded Edition
-> **SteelSeries OLED & RGB Hub (`v1.54`)** is **heavily inspired by the original [OLED Customizer](https://github.com/0z-zy/OLED_Customizer) created by [0z-zy](https://github.com/0z-zy)** (and the foundational [SteelSeries-Spotify-Linker](https://github.com/Firewee/SteelSeries-Spotify-Linker) by **[Firewee](https://github.com/Firewee)**).  
-> It **retains and includes all features of the original application** (Spotify & Windows SMTC media dashboard, CPU/GPU/RAM/FPS Ghost-Monitor, adaptive volume control, Discord RPC & global mic mute, OLED calculator, 4 clock themes, and SteelSeries profile backups), while being significantly expanded by **[gizmous](https://github.com/Gizmous100)** with brand-new wireless headset battery telemetry, live weather & multi-region global AQI, 9-language OLED localization, smart AFK power-saving with in-game suppression, 10-zone mouse RGB & profile sync, and anti-jitter adaptive rendering.  
+> **SteelSeries OLED & RGB Hub (`v1.55`)** is **heavily inspired by the original [OLED Customizer](https://github.com/0z-zy/OLED_Customizer) created by [0z-zy](https://github.com/0z-zy)** (and the foundational [SteelSeries-Spotify-Linker](https://github.com/Firewee/SteelSeries-Spotify-Linker) by **[Firewee](https://github.com/Firewee)**).  
+> It is built on the original **Python (`v1.x`) edition** of OLED Customizer and **retains all of that edition's features** (Spotify & Windows SMTC media dashboard, CPU/GPU/RAM/FPS Ghost-Monitor, adaptive volume control, Discord RPC & global mic mute, OLED calculator, 4 clock themes, and SteelSeries profile backups), while being significantly expanded by **[gizmous](https://github.com/Gizmous100)** with brand-new wireless headset battery telemetry, live weather & multi-region global AQI, 9-language OLED localization, smart AFK power-saving with in-game suppression, 10-zone mouse RGB & profile sync, and anti-jitter adaptive rendering.  
+> OLED Customizer itself has since moved on to a native Rust rewrite (`v2.0`) with its own new features (more clock faces and media player layouts, an audio spectrum visualizer, SignalRGB colour sync); those are a separate project and are not part of this edition.  
 > ✨ **This application and all of its expansions were 100% vibe-coded in their entirety.**
 
 ---
@@ -32,7 +33,7 @@
   - [8. 🛡️ Fault-Tolerant Architecture & Stability Hardening](#8-️-fault-tolerant-architecture--stability-hardening)
   - [9. 🎯 Real-Time Profile Switch Detection & OLED Overlay (Fixer)](#9--real-time-profile-switch-detection--oled-overlay-fixer)
   - [10. ⌨️ Keyboard Lock Keys Indicators (Caps / Num / Scroll Lock)](#10-️-keyboard-lock-keys-indicators-caps--num--scroll-lock)
-- [📈 Version History (`v1.00` → `v1.54`)](#-version-history-v100--v154)
+- [📈 Version History (`v1.00` → `v1.55`)](#-version-history-v100--v155)
 - [🚀 Complete Feature Overview](#-complete-feature-overview)
   - [🎵 Dynamic Media Dashboard](#-dynamic-media-dashboard)
   - [🌡️ Ghost-Monitor (Hardware Stats & FPS)](#️-ghost-monitor-hardware-stats--fps)
@@ -52,7 +53,7 @@
 
 ## 🆕 Major New Features & Expansions (by gizmous)
 
-Compared to the original OLED Customizer, **SteelSeries OLED & RGB Hub (`v1.54`)** introduces **5 major new functional modules (`+0.50`)** and **6 core architectural & UX upgrades (`+0.06`)**:
+Compared to the original OLED Customizer, **SteelSeries OLED & RGB Hub (`v1.55`)** introduces **5 major new functional modules (`+0.50`)** and **6 core architectural & UX upgrades (`+0.06`)**:
 
 ### 1. 🎧 Wireless Headset Battery & Native USB HID Telemetry
 - **Direct USB HID Battery Readout**: Communicates directly with SteelSeries USB wireless transceivers via native Win32 HID reports (`[0x06, 0xb0]`) to read real-time battery levels for **SteelSeries Arctis Nova 7** (as well as compatible Cloud III / HyperX wireless headsets) without relying on heavy background services.
@@ -127,7 +128,7 @@ Compared to the original OLED Customizer, **SteelSeries OLED & RGB Hub (`v1.54`)
 
 ---
 
-## 📈 Version History (`v1.00` → `v1.54`)
+## 📈 Version History (`v1.00` → `v1.55`)
 
 > 📄 **For a complete, detailed description of all changes since the beginning of the project, see [`CHANGELOG.md`](CHANGELOG.md).**
 
@@ -146,6 +147,7 @@ Compared to the original OLED Customizer, **SteelSeries OLED & RGB Hub (`v1.54`)
 | **`v1.50`** | 🆕 Major (`+0.10`) | **Keyboard Lock Keys HUD & Badges, Safe GameSense AFK Blackout & Profile Safeguard** (instant HUD overlay and zero-overlap discrete clock badges for Caps/Num/Scroll Lock, non-destructive GameSense AFK lighting isolation eliminating 429 rate-limiting and orange mouse fallback, lean forceDeploy active profile redeploy). |
 | **`v1.53`** | ✨ Fix / Feature Upgrade (`+0.01`) | **Gamepad & External Input AFK Idle Decoupling & Sleep Blackout Fix** (automatic XInput controller connection detection with 1s caching, external device input desynchronization detection, decoupled keyboard/mouse idle tracking, and hardened wake fallback). |
 | **`v1.54`** | ✨ Fix / Feature Upgrade (`+0.01`) | **Per-profile RGB colour sync on profile switch** (each SteelSeries / GG profile can carry its own RGB colour in `profile_colors`; switching profiles applies the new colour only when it differs from the currently applied one, so the backlight no longer blinks when profiles share the same colour set. AFK blackout always takes priority), **in-game FPS view & stable FPS counter** (FPS of the foreground game averaged over 1 s replaces the clock face during games; auto-switch limits System Stats to games), a **clock-less screen** with centred weather or an empty face that keeps all clock widgets, and **full code-review hardening** (verified updates from a single release with a required SHA-256, Spotify OAuth CSRF and local-receiver DNS-rebinding guards, safe single-instance startup, non-blocking lighting worker with retries, calculator default `Ctrl + F12`, and many reliability fixes). |
+| **`v1.55`** | ✨ Fix / Feature Upgrade (`+0.01`) | **Orange mouse after AFK wake fix** (the `STEELSERIES_AFK_RGB` heartbeat is sent only by the Lighting-Worker, so it can no longer land right after a wake's `/stop_game` and revive the lighting game without a colour — the mouse now returns to its GG profile colour instead of GameSense's default orange). |
 
 
 ---
@@ -257,11 +259,11 @@ To sync your Discord microphone mute/deafen state and toggle Discord mute via ho
 ```text
 SteelSeries_OLED_Hub/
 ├── .gitignore                   # Git ignore rules for build/dist/cache files
-├── CHANGELOG.md                 # Full version-by-version changelog (v1.00 -> v1.54)
+├── CHANGELOG.md                 # Full version-by-version changelog (v1.00 -> v1.55)
 ├── LICENSE                      # MIT License (gizmous & original copyright 0z-zy / Firewee)
 ├── README.md                    # Project documentation
 ├── main.py                      # Application entry point & single-instance guard
-├── version.py                   # Version (1.54) and author metadata
+├── version.py                   # Version (1.55) and author metadata
 ├── version_info.py              # Windows executable version metadata
 ├── SteelSeries-OLED-Hub.spec    # PyInstaller build specification
 ├── requirements.txt             # Python dependencies
@@ -276,10 +278,10 @@ SteelSeries_OLED_Hub/
 
 ## 📚 Acknowledgments & Credits
 
-**SteelSeries OLED & RGB Hub (`v1.54`)** stands on the shoulders of great open-source projects and **includes all features of the original application** alongside major new expansions (built & expanded **100% via vibe coding**):
+**SteelSeries OLED & RGB Hub (`v1.55`)** stands on the shoulders of great open-source projects and **includes all features of the original Python (`v1.x`) OLED Customizer** alongside major new expansions (built & expanded **100% via vibe coding**):
 
-- **Author & Maintainer (`v1.54`)**: **[gizmous](https://github.com/Gizmous100)** — author of the `v1.10`–`v1.54` expansions (Wireless Headset Battery HID, Live Weather & Multi-Region Global AQI, 9-Language OLED Localization, Smart AFK + In-Game Suppression, Auto-Game Hardware Monitor, 10-Zone Mouse RGB & GG Config Sync, SMTC/Prime Video Hysteresis, and Adaptive Anti-Jitter Clock Layouts), **vibe-coded in its entirety**.
-- **Original Application & Inspiration**: **[0z-zy](https://github.com/0z-zy)** — creator of the original [OLED Customizer](https://github.com/0z-zy/OLED_Customizer), which served as the direct inspiration and base for this project. All original features created by **0z-zy** are fully preserved in this edition.
+- **Author & Maintainer (`v1.55`)**: **[gizmous](https://github.com/Gizmous100)** — author of the `v1.10`–`v1.55` expansions (Wireless Headset Battery HID, Live Weather & Multi-Region Global AQI, 9-Language OLED Localization, Smart AFK + In-Game Suppression, Auto-Game Hardware Monitor, 10-Zone Mouse RGB & GG Config Sync, SMTC/Prime Video Hysteresis, and Adaptive Anti-Jitter Clock Layouts), **vibe-coded in its entirety**.
+- **Original Application & Inspiration**: **[0z-zy](https://github.com/0z-zy)** — creator of the original [OLED Customizer](https://github.com/0z-zy/OLED_Customizer), which served as the direct inspiration and base for this project. All features of the original Python (`v1.x`) edition created by **0z-zy** are fully preserved in this edition (the later Rust `v2.0` rewrite of OLED Customizer is a separate project).
 - **Foundational Inspiration**: **[Firewee](https://github.com/Firewee)** — creator of [SteelSeries-Spotify-Linker](https://github.com/Firewee/SteelSeries-Spotify-Linker), whose core OLED & Spotify integration inspired the original project.
 
 ---
@@ -291,4 +293,4 @@ SteelSeries_OLED_Hub/
 
 ---
 
-**Developed and Expanded by [gizmous](https://github.com/Gizmous100) (`v1.54`) • 100% Vibe-Coded • Includes all original features & heavily inspired by [OLED Customizer](https://github.com/0z-zy/OLED_Customizer) by [0z-zy](https://github.com/0z-zy) & [Firewee](https://github.com/Firewee).**
+**Developed and Expanded by [gizmous](https://github.com/Gizmous100) (`v1.55`) • 100% Vibe-Coded • Includes all OLED Customizer `v1.x` features & heavily inspired by [OLED Customizer](https://github.com/0z-zy/OLED_Customizer) by [0z-zy](https://github.com/0z-zy) & [Firewee](https://github.com/Firewee).**

@@ -8,6 +8,15 @@ Complete version history for **SteelSeries OLED & RGB Hub**, developed and expan
 
 ---
 
+## [`v1.55`] — 2026-11-28 — 🖱️ Orange Mouse After AFK Wake Fix
+### ✨ Fix / Feature Upgrade (`+0.01`)
+- **AFK_GAME heartbeat moved to the Lighting-Worker (`src/SteelSeriesAPI.py`):**
+  - On wake the Lighting-Worker releases the lighting to GG (`/stop_game` + redeploy of the native Engine configs, ~2 s) and only then records the "released" state. The 25 s render-loop heartbeat still saw the AFK blackout as active during that window and could send `/game_heartbeat` for `STEELSERIES_AFK_RGB` right after the `/stop_game` (it could even wait on the send lock and go out immediately after it).
+  - That heartbeat revived the stopped lighting game without any `LIGHTING` event, so the mouse showed GameSense's default orange instead of its GG profile colour until the game timed out (up to 60 s). It happened on roughly one wake in ten.
+  - The `STEELSERIES_AFK_RGB` heartbeat (every 20 s while the hub drives the lighting) is now sent only by the Lighting-Worker, the thread that also sends `/stop_game`, so it can never interleave with a release (AGENTS.md: all lighting I/O on the Lighting-Worker). The render loop keeps the OLED game heartbeat only.
+
+---
+
 ## [`v1.54`] — 2026-11-26 — 🎨 Per-Profile RGB Sync, In-Game FPS View & Full Code-Review Hardening
 ### ✨ Fix / Feature Upgrade (`+0.01`)
 - **Per-profile RGB colour sync (`src/DisplayManager.py`, `src/UserPreferences.py`, `src/SteelSeriesAPI.py`):**
